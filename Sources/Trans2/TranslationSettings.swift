@@ -208,6 +208,7 @@ struct SRTTranslationService {
         workers: Int,
         polishWorkers: Int = Spec.defaultPolishWorkers,
         outputDirectory: URL? = nil,
+        plannedOutput: URL? = nil,
         pauseGate: PauseGate? = nil,
         onProgress: (@Sendable (CueProgress) -> Void)? = nil
     ) async throws -> SRTTranslationOutcome {
@@ -248,18 +249,24 @@ struct SRTTranslationService {
         }
 
         let assembled = Self.assemble(blocks, translations: translations, mode: outputMode)
-        let outputURL = Self.outputURL(
+        let outputURL = plannedOutput ?? OutputPaths.uniqueFile(Self.outputURL(
             for: source,
             language: language,
             suffix: suffix,
             outputDirectory: outputDirectory
-        )
-        try assembled.write(to: outputURL, atomically: true, encoding: .utf8)
+        ))
+        try Task.checkCancellation()
+        let directory = outputURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let stagedFile = directory.appending(path: ".trans2-\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: stagedFile) }
+        try assembled.write(to: stagedFile, atomically: true, encoding: .utf8)
+        try OutputPaths.publish(stagedFile, to: outputURL)
 
         return SRTTranslationOutcome(
             sourceURL: source,
             outputURL: outputURL,
-            translatedCount: translations.compactMap { $0 }.count,
+            translatedCount: successCount,
             errorCount: translated.errorCount,
             cueCount: cueCount
         )

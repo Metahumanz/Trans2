@@ -74,7 +74,7 @@ struct CompletionNotifierTests {
     }
 
     @Test
-    func failedBatchPostsFailureNotification() async {
+    func partialBatchNotificationReportsSuccessesAndFailures() async {
         let spy = NotificationPosterSpy()
         let notifier = CompletionNotifier(
             poster: spy,
@@ -87,6 +87,7 @@ struct CompletionNotifierTests {
         let posted = await spy.posted
         #expect(posted.count == 1)
         #expect(!posted[0].title.isEmpty)
+        #expect(posted[0].body.contains("1"))
         #expect(posted[0].body.contains("2"))
     }
 

@@ -122,6 +122,7 @@ struct TranscriptionReport: Sendable {
     let audioPreparationCommand: String
     let whisperCommand: String
     let outputFiles: [URL]
+    var failure: String? = nil
 
     var containsTranscriptContent: Bool {
         TranscriptContentDetector.containsContent(in: outputFiles)

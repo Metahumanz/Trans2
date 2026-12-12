@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Testing
 import TransCore
@@ -9,6 +10,11 @@ import TransCore
 @Suite(.serialized)
 @MainActor
 struct AppModelPipelineTests {
+    nonisolated private static var runsSubtitleTests: Bool {
+        let environment = ProcessInfo.processInfo.environment
+        return environment["TRANS2_SRT_E2E"] == "1" || environment["TRANS2_E2E"] == "1"
+    }
+
     private var environment: [String: String] { ProcessInfo.processInfo.environment }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["TRANS2_E2E"] == "1"))
@@ -100,7 +106,7 @@ struct AppModelPipelineTests {
 }
 
 extension AppModelPipelineTests {
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["TRANS2_E2E"] == "1"))
+    @Test(.enabled(if: Self.runsSubtitleTests))
     func subtitleOnlyQueueSkipsWhisperAndWritesToOutputDirectory() async throws {
         let apiBase = ProcessInfo.processInfo.environment["TRANS2_E2E_API"] ?? "http://127.0.0.1:8765/v1"
         let root = FileManager.default.temporaryDirectory
@@ -146,26 +152,33 @@ extension AppModelPipelineTests {
 
         """.write(to: source, atomically: true, encoding: .utf8)
 
-        model.addMediaURLs([source])
+        let otherDirectory = root.appending(path: "other")
+        try FileManager.default.createDirectory(at: otherDirectory, withIntermediateDirectories: true)
+        let sameName = otherDirectory.appending(path: "existing.srt")
+        try subtitle("Second subtitle").write(to: sameName, atomically: true, encoding: .utf8)
+        let existingOutput = output.appending(path: "existing.zh.srt")
+        let previousContents = "Keep this existing output"
+        try previousContents.write(to: existingOutput, atomically: true, encoding: .utf8)
+
+        model.addMediaURLs([source, sameName])
         await model.waitForMediaScan()
-        #expect(model.inputFiles.count == 1)
-        #expect(model.canStart) // no whisper CLI/model required
+        #expect(model.inputFiles.count == 2)
+        #expect(model.canStart)
+        let predicted = model.expectedOutputFiles
+        #expect(predicted.map(\.lastPathComponent) == ["existing.zh-1.srt", "existing.zh-2.srt"])
 
         model.startTranscription()
-        for _ in 0..<120 {
-            if !model.isRunning, model.lastOutcome != nil { break }
-            try await Task.sleep(for: .milliseconds(200))
-        }
+        await model.waitForTranscription()
+        #expect(model.lastOutcome == .succeeded(inputFileCount: 2, outputFiles: predicted))
+        #expect(model.lastRunOutputFiles == predicted)
 
-        guard case .succeeded = model.lastOutcome else {
-            Issue.record("SRT-only run failed: \(String(describing: model.lastOutcome)); \(model.logsText)")
-            return
-        }
-        let translated = output.appending(path: "existing.zh.srt")
-        #expect(FileManager.default.fileExists(atPath: translated.path))
-        let text = try String(contentsOf: translated, encoding: .utf8)
-        #expect(text.contains("译：Existing subtitle"))
-        #expect(text.contains("Existing subtitle"))
+        let first = try #require(predicted.first)
+        let second = try #require(predicted.last)
+        #expect(try String(contentsOf: existingOutput, encoding: .utf8) == previousContents)
+        #expect(try String(contentsOf: first, encoding: .utf8).contains("译：Existing subtitle"))
+        #expect(try String(contentsOf: second, encoding: .utf8).contains("译：Second subtitle"))
+        #expect(model.queueState(for: source) == .done)
+        #expect(model.queueState(for: sameName) == .done)
     }
 }
 
@@ -254,7 +267,7 @@ extension AppModelPipelineTests {
 }
 
 extension AppModelPipelineTests {
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["TRANS2_E2E"] == "1"))
+    @Test(.enabled(if: Self.runsSubtitleTests))
     func customSuffixIsUsedForTranslatedFiles() async throws {
         let apiBase = ProcessInfo.processInfo.environment["TRANS2_E2E_API"] ?? "http://127.0.0.1:8765/v1"
         let root = FileManager.default.temporaryDirectory
@@ -318,11 +331,102 @@ extension AppModelPipelineTests {
 
         // Progress bookkeeping the status card reads.
         #expect(model.translatedFileCount == 1)
-        #expect(model.completedInputStems.contains("clip"))
-        #expect(model.failedInputStems.isEmpty)
+        #expect(model.runFileResults[source]?.translation?.outputURL == translated)
         #expect(model.runStartedAt == nil)
         #expect((model.lastRunDuration ?? 0) > 0)
         #expect(model.queueState(for: source) == .done)
         #expect(model.activeCueProgress == nil)
+    }
+}
+
+
+extension AppModelPipelineTests {
+    @Test(.enabled(if: Self.runsSubtitleTests), arguments: TranslationTiming.allCases)
+    func mixedQueueTracksSameNameInputsIndividually(timing: TranslationTiming) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "trans2-mixed-\(UUID().uuidString)")
+        let support = root.appending(path: "support")
+        let badDirectory = root.appending(path: "bad")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: badDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suite = "trans2-mixed-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = ProviderStore(secrets: MemorySecretStore())
+        _ = try store.upsert(Provider(
+            id: "mock", name: "Mock",
+            baseURL: environment["TRANS2_E2E_API"] ?? "http://127.0.0.1:8765/v1",
+            model: "mock", apiKey: "k"
+        ), activate: true)
+        try store.save(to: support.appending(path: "providers.json"))
+
+        let script = root.appending(path: "fake-whisper")
+        try """
+        #!/bin/sh
+        while [ "$#" -gt 0 ]; do
+          if [ "$1" = "-of" ]; then
+            shift
+            printf '1\\n00:00:00,000 --> 00:00:01,000\\nFake transcript\\n' > "$1.srt"
+          fi
+          shift
+        done
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let fakeModel = root.appending(path: "fake-model.bin")
+        try Data([1]).write(to: fakeModel)
+
+        let srt = root.appending(path: "clip.srt")
+        let original = subtitle("Original subtitle")
+        try original.write(to: srt, atomically: true, encoding: .utf8)
+        let audio = root.appending(path: "clip.wav")
+        let silence = Data(count: 3_200)
+        try (AudioExtractor.wavHeader(dataByteCount: silence.count) + silence).write(to: audio)
+        let badAudio = badDirectory.appending(path: "clip.wav")
+        try Data([1]).write(to: badAudio)
+
+        var settings = TranslationSettings()
+        settings.isEnabled = true
+        settings.polish = false
+        settings.apiRetries = 0
+        settings.timing = timing
+        defaults.set(script.path, forKey: "whisperCLIPath")
+        defaults.set(fakeModel.path, forKey: "modelPath")
+        defaults.set(root.path, forKey: "outputDirectoryPath")
+        defaults.set(["srt"], forKey: "outputFormats")
+        defaults.set(try JSONEncoder().encode(settings), forKey: "translationSettings")
+
+        let model = AppModel(
+            completionNotifier: CompletionNotifier(isEligibleForNotifications: { false }),
+            defaults: defaults, providerStore: store, supportDirectory: support
+        )
+        model.addMediaURLs([srt, badAudio, audio])
+        await model.waitForMediaScan()
+        var fileChanges: [URL] = []
+        let observer = model.$currentInputID.compactMap { $0 }.sink { fileChanges.append($0) }
+        defer { observer.cancel() }
+
+        #expect(model.expectedOutputFiles.contains { $0.lastPathComponent == "clip-2.srt" })
+        #expect(model.canStart)
+        model.startTranscription()
+        await model.waitForTranscription()
+
+        #expect(fileChanges.first == badAudio)
+        #expect(fileChanges.contains(audio))
+        #expect(model.queueState(for: srt) == .done)
+        #expect(model.queueState(for: audio) == .done)
+        #expect(model.queueState(for: badAudio) == .failed)
+        #expect(model.runFileResults[badAudio]?.failure != nil)
+        #expect(model.runFileResults[audio]?.translation?.outputURL.lastPathComponent == "clip-2.zh.srt")
+        #expect(try String(contentsOf: srt, encoding: .utf8) == original)
+        #expect(model.lastOutcome == .partiallySucceeded(
+            successCount: 2, failureCount: 1, outputFiles: model.lastRunOutputFiles
+        ))
+        #expect(model.lastRunOutputFiles.count == 3)
+    }
+
+    private func subtitle(_ text: String) -> String {
+        "1\n00:00:01,000 --> 00:00:02,000\n\(text)\n"
     }
 }

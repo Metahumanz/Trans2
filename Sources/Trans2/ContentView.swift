@@ -252,6 +252,9 @@ struct PersistentActionBar: View {
                     Text(L.tr("bar.done_files", inputFileCount))
                         .font(.system(size: UITypographyScale.scaled(13), weight: .medium))
                 }
+            case let .partiallySucceeded(successCount, failureCount, _):
+                Label(L.tr("log.completed_summary", successCount, failureCount), systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Color(nsColor: .systemOrange))
             case let .noSpeech(fileNames, _):
                 HStack(spacing: 8) {
                     Image(systemName: "waveform.badge.exclamationmark")
@@ -444,7 +447,7 @@ struct PersistentActionBar: View {
             .buttonStyle(.bordered)
         case let .finished(outcome):
             switch outcome {
-            case .succeeded:
+            case .succeeded, .partiallySucceeded:
                 successTrailing
             case .noSpeech:
                 HStack(spacing: 12) {

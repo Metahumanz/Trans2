@@ -500,6 +500,10 @@
 "transcription.demux_plan" = "音频提取方案：%@（音频 %d KB / 文件 %d KB）";
 "transcription.demux_extracted" = "音频提取完成：%@，读取 %d KB，%d 帧，%.1f 秒";
 
+"transcription.missing_output" = "未生成转写文件 %@。";
+"log.input_failed" = "处理 %@ 失败：%@";
+"result.partial.title" = "部分完成";
+"result.file_failures" = "处理失败的文件";
 "audio.error.timeline" = "无法保留原始音轨时间轴。";
 "audio.error.too_long" = "音频超过 WAV 文件大小上限。";
 "audio.error.incomplete" = "提取出的音频不完整。";
