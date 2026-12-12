@@ -499,3 +499,11 @@
 "transcription.demux_unsupported" = "高速抽出をスキップ: %@ は未対応。AVFoundation に切り替えます。";
 "transcription.demux_plan" = "音声抽出の方針: %@（音声 %d KB / ファイル %d KB）";
 "transcription.demux_extracted" = "音声抽出完了: %@、%d KB 読み取り、%d フレーム、%.1f 秒";
+
+"transcription.missing_output" = "文字起こしファイル %@ が生成されませんでした。";
+"log.input_failed" = "%@ の処理に失敗しました：%@";
+"result.partial.title" = "一部完了";
+"result.file_failures" = "処理できなかったファイル";
+"audio.error.timeline" = "音声のタイムラインを維持できませんでした。";
+"audio.error.too_long" = "音声が WAV のファイルサイズ上限を超えています。";
+"audio.error.incomplete" = "抽出した音声が不完全です。";

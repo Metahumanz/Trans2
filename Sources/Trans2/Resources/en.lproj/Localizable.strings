@@ -499,3 +499,11 @@
 "transcription.demux_unsupported" = "Fast audio path skipped: %@ is not supported; using AVFoundation.";
 "transcription.demux_plan" = "Audio plan: %@ (audio %d KB / file %d KB)";
 "transcription.demux_extracted" = "Audio extracted: %@, read %d KB, %d frames, %.1fs";
+
+"transcription.missing_output" = "No transcription output was generated for %@.";
+"log.input_failed" = "Failed to process %@: %@";
+"result.partial.title" = "Completed with failures";
+"result.file_failures" = "Files that could not be processed";
+"audio.error.timeline" = "Could not preserve the audio timeline.";
+"audio.error.too_long" = "The audio exceeds the WAV size limit.";
+"audio.error.incomplete" = "The extracted audio is incomplete.";

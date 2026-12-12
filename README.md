@@ -7,9 +7,9 @@
 [下载最新版](https://github.com/Metahumanz/Trans2/releases) · [更新日志](CHANGELOG.md) · [GPLv3](LICENSE)
 
 ```
-音视频 ──afconvert──▶ whisper.cpp ──▶ SRT ──▶ OpenAI 兼容 API / Ollama ──▶ 双语 SRT
-                                          ▲
-                                  已有 .srt 直接进入翻译
+音视频 ──音频提取──▶ whisper.cpp ──▶ SRT ──▶ OpenAI 兼容 API / Ollama ──▶ 双语 SRT
+                                       ▲
+                               已有 .srt 直接进入翻译
 ```
 
 转写全程在本机完成；只有翻译这一步会把字幕文本发送到你选择的模型服务。
@@ -27,7 +27,7 @@
 
 - **一条队列，两种输入**：音视频走「转写 → 翻译」，`.srt` 直接走「翻译」，也可以混在一起。
 - **本地转写**：whisper.cpp + Metal；可选 Core ML / ANE encoder；批量、实时文本、VAD、TXT/SRT/VTT/JSON 导出。
-- **音频提取带进度**：MP4/MOV/M4V/M4A 会解析 sample table，按音频实际分布自动选择「只读音频区间」或「顺序流式读取」；其他格式走 AVFoundation，`afconvert` 只作为兜底。提取过程显示百分比。
+- **音频提取带进度**：符合条件的 MP4/MOV/M4V/M4A 会按音频分布选择只读音频区间或顺序读取，再把音频对齐到原媒体时间轴。复杂剪辑由 AVFoundation 渲染，提取过程显示百分比。
 - **AI 翻译**：任意 OpenAI 兼容接口或本地 Ollama；目标语言中文 / 英文 / 日文 / 韩文；可开关「模型润色」。
 - **两种翻译时机**：
   - **全部转写完成后**：整批转写结束，再统一翻译，适合先检查原文；
@@ -109,6 +109,7 @@ swift test --disable-sandbox
 | `existing.srt` | `existing.zh.srt`（设置了统一输出目录时写到那里） |
 
 - `movie.srt` 是 whisper 原文，`movie.zh.srt` 是翻译结果（默认双语）。
+- 输出重名时会自动编号，例如 `movie.zh-1.srt`。任务开始前的「将生成」区域会显示计划路径。
 - 后缀可在「设置 → 翻译 → 文件名后缀」修改：填 `_translated` 得到 `movie_translated.srt`，填 `_{lang}` 得到 `movie_zh.srt`；空格和路径字符在写文件时会被忽略。
 - 翻译失败不会丢掉转写结果：失败写进日志，结果页会提示失败段数。
 - 只放 `.srt` 时不需要 whisper-cli 或模型。
@@ -163,9 +164,12 @@ swift test --disable-sandbox
 # 端到端：真实 say 语音 + 真实 whisper-cli + 本地 mock 翻译服务
 python3 Scripts/mock-openai-server.py &
 TRANS2_E2E=1 swift test --disable-sandbox --filter AppModelPipelineTests
+
+# 不需要 Whisper 模型的端到端用例（使用同一个 mock 服务）
+TRANS2_SRT_E2E=1 swift test --disable-sandbox
 ```
 
-端到端覆盖：`say` 语音 → `afconvert` → `whisper-cli` → 翻译 HTTP → 双语 SRT → 预览；纯 `.srt` 队列跳过 whisper；以及「边转写边翻译」的双文件流水线。
+端到端覆盖真实语音提取、Whisper 转写、翻译 HTTP、双语 SRT 和预览。PR 检查会运行常规测试，以及纯字幕和混合队列用例。
 
 ## 发布与更新日志
 
@@ -173,9 +177,10 @@ TRANS2_E2E=1 swift test --disable-sandbox --filter AppModelPipelineTests
 [.github/workflows/release.yml](.github/workflows/release.yml)：
 
 ```sh
-# 先确认 VERSION 与 tag 一致
-git tag v0.3.1
-git push origin main --tags
+# 在准备发布的提交上创建与 VERSION 一致的标签
+tag="v$(cat VERSION)"
+git tag -a "$tag" -m "Trans2 $tag"
+git push --atomic origin main "refs/tags/$tag"
 ```
 
 工作流会：
@@ -194,9 +199,8 @@ git push origin main --tags
 - 不是字幕编辑器：没有时间轴拖动、逐句校对界面。
 - 发布产物为 ad-hoc 签名，首次打开需右键「打开」或 `xattr -cr`。
 - 翻译会消耗所选服务的额度；密钥以明文保存在本机文件，请自行保护用户目录。
-- 同一次批量里若两个同名 `.srt` 指向同一个统一输出目录，后一个会覆盖前一个。
 - 「边转写边翻译」是按文件流水线，不是逐句实时翻译。
-- 源文件在**网络卷**（SMB / NFS）上时，提取音频必须把整个文件读一遍：2 小时、4.8 GB 的视频在这类盘上约 7 分钟（afconvert 约 11.5 分钟）。把文件复制到本机后再处理通常只需十几秒。
+- 源文件在**网络卷**（SMB / NFS）上且需要顺序读取时，音频提取耗时取决于媒体文件大小和网络速度。
 - 只读音频区间的加速只在音频以较大块交织的文件上生效；细粒度交织（音频每几十 KB 一小块）时读取次数太多，会自动退回顺序读取。
 
 ## 来源与许可

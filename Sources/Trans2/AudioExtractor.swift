@@ -5,6 +5,8 @@ enum AudioExtractionError: LocalizedError {
     case noAudioTrack(String)
     case readerFailed(String)
     case sampleBufferUnavailable
+    case unsupportedTimeline
+    case recordingTooLong
 
     var errorDescription: String? {
         switch self {
@@ -14,6 +16,10 @@ enum AudioExtractionError: LocalizedError {
             return L.tr("audio.error.reader_failed", reason)
         case .sampleBufferUnavailable:
             return L.tr("audio.error.sample_buffer")
+        case .unsupportedTimeline:
+            return L.tr("audio.error.timeline")
+        case .recordingTooLong:
+            return L.tr("audio.error.too_long")
         }
     }
 }
@@ -29,10 +35,43 @@ struct AudioExtractor {
     static let channelCount: Int = 1
     static let bitsPerSample: Int = 16
 
-    /// - Parameter onProgress: processed fraction in `0...1` (audio time based).
+    /// A single, constant-rate segment can be aligned after decoding raw AAC.
+    /// More complex edits are rendered directly from the source container.
+    struct Timeline: Sendable {
+        let sourceStart: Int64
+        let targetStart: Int64
+        let length: Int64
+
+        var sourceEnd: Int64 { sourceStart + length }
+    }
+
+    static func singleSegmentTimeline(for input: URL) async throws -> Timeline? {
+        let asset = AVURLAsset(url: input)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard tracks.count == 1, let track = tracks.first else { return nil }
+        let segments = try await track.load(.segments).filter { !$0.isEmpty }
+        guard segments.count == 1, let mapping = segments.first?.timeMapping,
+              let sourceStart = frame(at: mapping.source.start), sourceStart >= 0,
+              let targetStart = frame(at: mapping.target.start), targetStart >= 0,
+              let sourceLength = frame(at: mapping.source.duration), sourceLength > 0,
+              frame(at: mapping.target.duration) == sourceLength else { return nil }
+        return Timeline(sourceStart: sourceStart, targetStart: targetStart, length: sourceLength)
+    }
+
+    private static let maxFrames = (Int64(UInt32.max) - 36) / 2
+
+    private static func frame(at time: CMTime) -> Int64? {
+        guard time.isNumeric else { return nil }
+        let frameTime = time.convertScale(Int32(sampleRate), method: .roundHalfAwayFromZero)
+        guard abs(frameTime.seconds) <= Double(maxFrames) / sampleRate else { return nil }
+        return frameTime.value
+    }
+
+    /// - Parameter timeline: placement of decoded AAC on the original media timeline.
     func extract(
         input: URL,
         output: URL,
+        timeline: Timeline? = nil,
         onProgress: (@Sendable (Double) async -> Void)? = nil
     ) async throws {
         let asset = AVURLAsset(url: input)
@@ -44,6 +83,16 @@ struct AudioExtractor {
         let duration = try? await asset.load(.duration)
         let totalSeconds = duration.map(CMTimeGetSeconds) ?? 0
         let hasDuration = totalSeconds.isFinite && totalSeconds > 0
+        if hasDuration, totalSeconds * Self.sampleRate > Double(Self.maxFrames) {
+            throw AudioExtractionError.recordingTooLong
+        }
+        // A decoder can return the rest of the final AAC packet past an edit.
+        // Bound the output by the container timeline as well as its sample PTS.
+        let trackRange = try? await track.load(.timeRange)
+        let sourceLimit = timeline?.sourceEnd ?? [trackRange?.end, duration]
+            .compactMap { $0.flatMap(Self.frame(at:)) }
+            .filter { $0 > 0 }
+            .min() ?? Self.maxFrames
 
         let reader = try AVAssetReader(asset: asset)
         let settings: [String: Any] = [
@@ -67,70 +116,83 @@ struct AudioExtractor {
 
         let fileManager = FileManager.default
         try? fileManager.removeItem(at: output)
-        guard fileManager.createFile(atPath: output.path, contents: nil) else {
+        guard fileManager.createFile(atPath: output.path, contents: Self.wavHeader(dataByteCount: 0)) else {
             throw AudioExtractionError.readerFailed("cannot create \(output.lastPathComponent)")
+        }
+        var completed = false
+        defer {
+            if !completed {
+                reader.cancelReading()
+                try? fileManager.removeItem(at: output)
+            }
         }
         let handle = try FileHandle(forWritingTo: output)
         defer { try? handle.close() }
+        try handle.seekToEnd()
+        var writtenFrames: Int64 = 0
+        var sourceEnd: Int64 = 0
+        let silence = Data(count: 64 * 1024)
 
-        // Placeholder header, rewritten with the real sizes when the stream ends.
-        try handle.write(contentsOf: Self.wavHeader(dataByteCount: 0))
-        var dataByteCount = 0
-        var processedSeconds = 0.0
-
-        do {
-            while reader.status == .reading {
-                try Task.checkCancellation()
-                guard let sampleBuffer = outputSettings.copyNextSampleBuffer() else { break }
-                if let block = CMSampleBufferGetDataBuffer(sampleBuffer) {
-                    let length = CMBlockBufferGetDataLength(block)
-                    if length > 0 {
-                        var data = Data(count: length)
-                        let status = data.withUnsafeMutableBytes { raw -> OSStatus in
-                            guard let base = raw.baseAddress else { return -1 }
-                            return CMBlockBufferCopyDataBytes(
-                                block,
-                                atOffset: 0,
-                                dataLength: length,
-                                destination: base
-                            )
-                        }
-                        guard status == kCMBlockBufferNoErr else {
-                            throw AudioExtractionError.sampleBufferUnavailable
-                        }
-                        try handle.write(contentsOf: data)
-                        dataByteCount += length
-                        processedSeconds += Double(length) / (Self.sampleRate * 2)
-                        if hasDuration {
-                            let fraction = min(processedSeconds / totalSeconds, 0.999)
-                            await onProgress?(fraction)
-                        }
-                    }
-                }
-                CMSampleBufferInvalidate(sampleBuffer)
+        while reader.status == .reading {
+            try Task.checkCancellation()
+            guard let sampleBuffer = outputSettings.copyNextSampleBuffer() else { break }
+            defer { CMSampleBufferInvalidate(sampleBuffer) }
+            guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
+            let byteCount = CMBlockBufferGetDataLength(block)
+            guard byteCount > 0 else { continue }
+            guard let startFrame = Self.frame(at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer)),
+                  byteCount.isMultiple(of: 2) else { throw AudioExtractionError.unsupportedTimeline }
+            let endFrame = startFrame + Int64(byteCount / 2)
+            sourceEnd = max(sourceEnd, endFrame)
+            let rangeStart = max(startFrame, timeline?.sourceStart ?? 0)
+            let rangeEnd = min(endFrame, sourceLimit)
+            let offset = (timeline?.targetStart ?? 0) - (timeline?.sourceStart ?? 0)
+            let targetStart = max(writtenFrames, rangeStart + offset)
+            let targetEnd = rangeEnd + offset
+            guard targetEnd <= Self.maxFrames, endFrame <= Self.maxFrames else {
+                throw AudioExtractionError.recordingTooLong
             }
-        } catch {
-            reader.cancelReading()
-            try? handle.close()
-            try? fileManager.removeItem(at: output)
-            throw error
+            if targetStart < targetEnd {
+                // AVFoundation can emit some edit-list gaps as silence itself.
+                // Frame positions prevent those samples from being added twice.
+                var gapBytes = (targetStart - writtenFrames) * 2
+                while gapBytes > 0 {
+                    try Task.checkCancellation()
+                    let bytes = Int(min(gapBytes, Int64(silence.count)))
+                    try handle.write(contentsOf: silence.prefix(bytes))
+                    gapBytes -= Int64(bytes)
+                }
+                let length = Int((targetEnd - targetStart) * 2)
+                let sourceByteOffset = Int((targetStart - offset - startFrame) * 2)
+                var data = Data(count: length)
+                let status = data.withUnsafeMutableBytes { raw -> OSStatus in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return CMBlockBufferCopyDataBytes(
+                        block, atOffset: sourceByteOffset, dataLength: length, destination: base
+                    )
+                }
+                guard status == kCMBlockBufferNoErr else { throw AudioExtractionError.sampleBufferUnavailable }
+                try handle.write(contentsOf: data)
+                writtenFrames = targetEnd
+            }
+            if hasDuration {
+                await onProgress?(min(Double(sourceEnd) / (totalSeconds * Self.sampleRate), 0.999))
+            }
         }
 
-        guard reader.status == .completed || reader.status == .reading else {
-            let reason = reader.error?.localizedDescription ?? "reader status \(reader.status.rawValue)"
-            try? fileManager.removeItem(at: output)
-            throw AudioExtractionError.readerFailed(reason)
+        try Task.checkCancellation()
+        guard reader.status == .completed else {
+            throw AudioExtractionError.readerFailed(reader.error?.localizedDescription ?? "reader status \(reader.status.rawValue)")
         }
-        guard dataByteCount > 0 else {
-            try? fileManager.removeItem(at: output)
-            throw AudioExtractionError.readerFailed("no audio data")
+        guard writtenFrames > 0 else { throw AudioExtractionError.readerFailed("no audio data") }
+        if let timeline, sourceEnd < timeline.sourceEnd {
+            throw AudioExtractionError.unsupportedTimeline
         }
 
-        // Rewrite the placeholder header in place, then trim to the real size.
         try handle.seek(toOffset: 0)
-        try handle.write(contentsOf: Self.wavHeader(dataByteCount: dataByteCount))
-        try handle.truncate(atOffset: UInt64(44 + dataByteCount))
+        try handle.write(contentsOf: Self.wavHeader(dataByteCount: Int(writtenFrames * 2)))
         try handle.synchronize()
+        completed = true
         await onProgress?(1)
     }
 

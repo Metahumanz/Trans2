@@ -137,6 +137,11 @@ struct TaskSidebarView: View {
                 .font(.caption)
                 .foregroundStyle(Color(nsColor: .systemGreen))
                 .accessibilityLabel(Text(L.tr("queue.state.done")))
+        case .noSpeech:
+            Image(systemName: "waveform.badge.exclamationmark")
+                .font(.caption)
+                .foregroundStyle(Color(nsColor: .systemOrange))
+                .accessibilityLabel(Text(L.tr("result.no_speech.badge")))
         case .failed:
             Image(systemName: "exclamationmark.octagon.fill")
                 .font(.caption)

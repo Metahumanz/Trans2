@@ -76,9 +76,6 @@ final class AppModel: ObservableObject {
     @Published private(set) var downloadedUpdate: URL?
     @Published private(set) var providers: [Provider] = []
     @Published private(set) var activeProviderID: String?
-    @Published private(set) var lastTranslationCount = 0
-    @Published private(set) var lastTranslationFailureCount = 0
-    @Published private(set) var pipelinedTranslatedFiles = 0
     @Published private(set) var lastRunTranslationWasEnabled = false
     @Published private(set) var lastRunTranslationTarget: Language = .zh
     /// Segment-level progress of the file currently being translated.
@@ -87,19 +84,19 @@ final class AppModel: ObservableObject {
     @Published private(set) var runStartedAt: Date?
     /// Wall-clock duration of the last finished batch.
     @Published private(set) var lastRunDuration: TimeInterval?
-    /// How many subtitle files the running batch has translated so far.
-    @Published private(set) var translatedFileCount = 0
-    /// Stems of queue files that already produced output in this run.
-    @Published private(set) var completedInputStems: Set<String> = []
-    /// Stems of queue files whose translation failed in this run.
-    @Published private(set) var failedInputStems: Set<String> = []
+    @Published private(set) var runFileResults: [URL: RunFileResult] = [:]
+    var lastTranslationCount: Int { runFileResults.values.reduce(0) { $0 + ($1.translation?.translatedCount ?? 0) } }
+    var lastTranslationFailureCount: Int { runFileResults.values.reduce(0) { $0 + ($1.translation?.errorCount ?? 0) } }
+    var translatedFileCount: Int { runFileResults.values.filter { $0.translation != nil }.count }
+    var pipelinedTranslatedFiles: Int { translatedFileCount }
     @Published var logs: [String]
     @Published var isRunning = false
     @Published var isCancelling = false
     @Published var statusText = ""
     @Published var overallProgress = 0.0
     @Published var currentFileProgress = 0.0
-    @Published var currentFileName = ""
+    @Published private(set) var currentInputID: URL?
+    var currentFileName: String { currentInputID?.lastPathComponent ?? "" }
     @Published var currentStageDescription = ""
     @Published var currentTranscriptionProgress = 0.0
     @Published var isDownloadingRuntime = false
@@ -133,6 +130,7 @@ final class AppModel: ObservableObject {
     private let supportDirectory: URL
     private let vadModelSearchRoots: [URL]?
     private let huggingFaceEnvironment: [String: String]
+    private var activeCueInputID: URL?
     private var hasPresentedInitialRuntimePrompt = false
     private var transcriptionTask: Task<Void, Never>?
     private var runtimeDownloadTask: Task<Void, Never>?
@@ -338,24 +336,35 @@ final class AppModel: ObservableObject {
         )
     }
 
-    /// Badge shown next to a queue row while a batch runs or after it ends.
     enum QueueFileState {
-        case working
-        case done
-        case failed
+        case working, done, noSpeech, failed
     }
 
     func queueState(for url: URL) -> QueueFileState? {
-        let stem = url.deletingPathExtension().lastPathComponent
-        if failedInputStems.contains(stem) { return .failed }
-        if completedInputStems.contains(stem) { return .done }
-        guard isRunning else { return nil }
-        let currentStem = (currentFileName as NSString).deletingPathExtension
-        if !currentStem.isEmpty, currentStem == stem { return .working }
-        // whisper transcribes a batch in one call, so every file that has not
-        // produced output yet is still being worked on.
-        if case .transcribingBatch = activePhase { return .working }
-        return nil
+        switch runFileResults[url]?.state {
+        case .working: return .working
+        case .done: return .done
+        case .noSpeech: return .noSpeech
+        case .failed: return .failed
+        default: return nil
+        }
+    }
+
+    var expectedOutputFiles: [URL] {
+        let plan = outputPlan(inputs: inputFiles, directoryPath: outputDirectoryPath,
+                              formats: outputFormats, translation: translationSettings)
+        return inputFiles.flatMap { plan[$0]?.files ?? [] }
+    }
+
+    private func outputPlan(
+        inputs: [URL], directoryPath: String, formats: Set<OutputFormat>, translation: TranslationSettings
+    ) -> [URL: PlannedFileOutputs] {
+        let path = directoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let directory = path.isEmpty ? nil : URL(fileURLWithPath: PathResolver.expandingTilde(path))
+        return OutputPaths.plan(
+            for: inputs, outputDirectory: directory,
+            formats: translation.isEnabled ? formats.union([.srt]) : formats, translation: translation
+        )
     }
 
     // MARK: - Updates
@@ -1041,21 +1050,25 @@ final class AppModel: ObservableObject {
         lastOutcome = nil
         lastRunOutputFiles = []
         selectedResultFileID = nil
-        lastTranslationCount = 0
-        lastTranslationFailureCount = 0
-        pipelinedTranslatedFiles = 0
-        translatedFileCount = 0
         activeCueProgress = nil
         lastRunDuration = nil
-        completedInputStems = []
-        failedInputStems = []
+        runFileResults = Dictionary(
+            inputFiles.map { ($0, RunFileResult()) }, uniquingKeysWith: { first, _ in first }
+        )
         lastRunTranslationWasEnabled = translationSettings.isEnabled
         lastRunTranslationTarget = translationSettings.targetLanguage
         activeSnapshot = snapshot
 
+        let outputs = outputPlan(inputs: snapshot.inputFiles, directoryPath: snapshot.outputDirectoryPath,
+                                 formats: snapshot.outputFormats, translation: snapshot.translation)
+        isRunning = true
         transcriptionTask = Task {
-            await runTranscription(snapshot)
+            await runTranscription(snapshot, outputs: outputs)
         }
+    }
+
+    func waitForTranscription() async {
+        await transcriptionTask?.value
     }
 
     func retryTranscriptionWithoutVAD() {
@@ -1108,40 +1121,33 @@ final class AppModel: ObservableObject {
         transcriptionTask?.cancel()
     }
 
-    private func runTranscription(_ snapshot: AppConfigurationSnapshot) async {
-        isRunning = true
+    private func runTranscription(
+        _ snapshot: AppConfigurationSnapshot, outputs: [URL: PlannedFileOutputs]
+    ) async {
         keepAwakeToken = KeepAwakeController.acquire(reason: KeepAwakeController.batchReason)
         let notifier = completionNotifier
         Task { await notifier.prepareForRun() }
         let runStartedAt = Date()
         self.runStartedAt = runStartedAt
         activeCueProgress = nil
-        translatedFileCount = 0
-        completedInputStems = []
-        failedInputStems = []
         clearPreviews()
         liveSegments = []
         logs.removeAll()
         statusText = L.tr("status.preparing_start")
         overallProgress = 0
         currentFileProgress = 0
-        currentFileName = ""
+        currentInputID = nil
         currentStageDescription = ""
         currentTranscriptionProgress = 0
         activePhase = .preparingInputs(currentIndex: 0, total: snapshot.inputFiles.count)
         runEffectiveMode = nil
         runCoreMLStatus = .notRequested
 
-        let service = TranscriptionService()
-        var translationContext: TranslationContext?
         let mediaInputs = snapshot.inputFiles.filter { $0.pathExtension.lowercased() != "srt" }
         let subtitleInputs = snapshot.inputFiles.filter { $0.pathExtension.lowercased() == "srt" }
         let hasMedia = !mediaInputs.isEmpty
         let modelPlan: RuntimeModelPlan?
-        var successCount = 0
-        var failureCount = 0
         var wasCancelled = false
-        var noSpeechFileNames: [String] = []
 
         if hasMedia {
             do {
@@ -1156,11 +1162,10 @@ final class AppModel: ObservableObject {
                     requestedMode: snapshot.accelerationMode
                 )
             } catch {
-                appendLog(error.localizedDescription)
-                statusText = L.tr("status.prepare_failed")
-                lastOutcome = .failed(summary: error.localizedDescription)
-                await finishTranscriptionRun(failureCount: snapshot.inputFiles.count)
-                return
+                for input in mediaInputs {
+                    recordFailure(error.localizedDescription, for: input)
+                }
+                modelPlan = nil
             }
         } else {
             modelPlan = nil
@@ -1206,252 +1211,149 @@ final class AppModel: ObservableObject {
             appendLog(L.tr("log.output_formats", snapshot.outputFormats.map(\.rawValue).sorted().joined(separator: ", ")))
         }
 
-        let totalFiles = snapshot.inputFiles.count
-        let batchInputs = mediaInputs.map { inputURL in
-            BatchTranscriptionInput(
-                inputURL: inputURL,
-                outputDirectory: URL(fileURLWithPath: resolvedOutputDirectoryPath(for: inputURL, overridePath: snapshot.outputDirectoryPath))
+        let batchInputs = mediaInputs.compactMap { input -> BatchTranscriptionInput? in
+            guard let prefix = outputs[input]?.transcriptionPrefix else { return nil }
+            return BatchTranscriptionInput(
+                inputURL: input, outputDirectory: prefix.deletingLastPathComponent(), outputPrefix: prefix
             )
         }
 
         do {
+            try Task.checkCancellation()
+            var context: TranslationContext?
+            var translationSetupFailure: String?
             if snapshot.translation.isEnabled {
-                translationContext = try await makeTranslationContext(snapshot)
-                if let translationContext {
-                    appendLog(L.tr("translation.log.config", translationContext.summary))
-                    appendLog(L.tr("translation.log.output_mode", snapshot.translation.outputMode.title))
-                    appendLog(L.tr("translation.log.polish", snapshot.translation.polish ? L.tr("log.enabled") : L.tr("log.disabled")))
+                do {
+                    context = try await makeTranslationContext(snapshot)
+                    if let context {
+                        appendLog(L.tr("translation.log.config", context.summary))
+                        appendLog(L.tr("translation.log.output_mode", snapshot.translation.outputMode.title))
+                        appendLog(L.tr("translation.log.polish", snapshot.translation.polish ? L.tr("log.enabled") : L.tr("log.disabled")))
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    translationSetupFailure = error.localizedDescription
                 }
+            } else if !subtitleInputs.isEmpty {
+                appendLog(L.tr("translation.log.subtitles_skipped", subtitleInputs.count))
+                for input in subtitleInputs { runFileResults[input]?.state = .skipped }
             }
-            var reports: [TranscriptionReport] = []
-            var translatedFiles: [URL] = []
-            if hasMedia,
-               let modelPlan,
-               let translationContext,
-               snapshot.translation.timing == .duringTranscription {
-                let result = try await transcribeAndTranslatePipelined(
-                    mediaInputs: mediaInputs,
-                    batchInputs: batchInputs,
-                    subtitleInputs: subtitleInputs,
-                    service: service,
-                    modelPlan: modelPlan,
-                    context: translationContext,
-                    snapshot: snapshot,
+
+            if let modelPlan, let context, snapshot.translation.timing == .duringTranscription {
+                try await transcribeAndTranslatePipelined(
+                    batchInputs: batchInputs, subtitleInputs: subtitleInputs, outputs: outputs,
+                    modelPlan: modelPlan, context: context, snapshot: snapshot,
                     awaitsCoreMLConfirmation: awaitsCoreMLConfirmation
                 )
-                reports = result.reports
-                translatedFiles = result.translatedFiles
             } else {
-                if hasMedia, let modelPlan {
-                    reports = try await service.transcribeBatch(
-                inputs: batchInputs,
-                whisperCLIPath: snapshot.whisperCLIPath,
-                modelPath: modelPlan.executionModelPath,
-                formats: snapshot.outputFormats,
-                sourceLanguage: snapshot.sourceLanguage,
-                translatesToEnglish: snapshot.translatesToEnglish,
-                usesTextContext: snapshot.usesTextContext,
-                vadSettings: snapshot.vadSettings,
-                onInputStageChange: { [weak self] index, stage in
-                    await MainActor.run {
-                        guard let self else { return }
-                        self.activePhase = .preparingInputs(currentIndex: index, total: totalFiles)
-                        self.statusText = L.tr("status.processing", index + 1, totalFiles)
-                        self.currentFileName = snapshot.inputFiles[index].lastPathComponent
-                        switch stage {
-                        case .preparing:
-                            self.currentStageDescription = stage.description
-                            self.currentFileProgress = 0.03
-                        case .extractingAudio:
-                            self.currentStageDescription = stage.description
-                            self.currentFileProgress = max(self.currentFileProgress, 0.12)
-                        default:
-                            break
-                        }
-                        let preparationProgress = min((Double(index) + self.currentFileProgress) / Double(totalFiles), 1.0)
-                        self.overallProgress = preparationProgress * 0.18 * (snapshot.translation.isEnabled ? 0.85 : 1.0)
-                    }
-                },
-                onInputAudioProgress: { [weak self] index, fraction in
-                    await MainActor.run {
-                        guard let self else { return }
-                        self.currentStageDescription = L.tr(
-                            "stage.extracting_audio_progress",
-                            Int((fraction * 100).rounded())
-                        )
-                        // Real extraction progress replaces the 12% stage floor.
-                        self.currentFileProgress = 0.03 + 0.15 * fraction
-                        let preparationProgress = min(
-                            (Double(index) + self.currentFileProgress) / Double(max(totalFiles, 1)),
-                            1.0
-                        )
-                        self.overallProgress = preparationProgress * 0.18
-                            * (snapshot.translation.isEnabled ? 0.85 : 1.0)
-                    }
-                },
-                onStageChange: { [weak self] stage in
-                    await MainActor.run {
-                        guard let self else { return }
-                        switch stage {
-                        case .transcribing:
-                            self.activePhase = .transcribingBatch(totalFiles: totalFiles)
-                            self.statusText = L.tr("stage.transcribing_batch", totalFiles)
-                            // A single-file batch can keep naming the file; a
-                            // multi-file batch has no per-file index to show.
-                            if totalFiles > 1 {
-                                self.currentFileName = ""
-                            }
-                            self.currentStageDescription = stage.description
-                            self.currentFileProgress = max(self.currentFileProgress, 0.18)
-                        case .finished:
-                            self.currentStageDescription = stage.description
-                            self.currentTranscriptionProgress = 1
-                            self.currentFileProgress = 1
-                            self.overallProgress = snapshot.translation.isEnabled ? 0.85 : 1
-                        default:
-                            break
-                        }
-                    }
-                },
-                onLog: { [weak self] line in
-                    await MainActor.run {
-                        self?.observeRuntimeAccelerationLog(line, expectedCoreML: awaitsCoreMLConfirmation)
-                        self?.appendLog(line)
-                    }
-                },
-                onTranscriptionProgress: { [weak self] progress in
-                    await MainActor.run {
-                        guard let self else { return }
-                        self.currentTranscriptionProgress = progress
-                        self.currentStageDescription = L.tr("stage.transcribing_progress", Int(progress * 100))
-                        self.currentFileProgress = max(0.18, 0.18 + 0.82 * progress)
-                        self.overallProgress = min(0.18 + 0.82 * progress, 1.0)
-                            * (snapshot.translation.isEnabled ? 0.85 : 1.0)
-                    }
-                },
-                onSegment: { [weak self] segment in
-                    await MainActor.run {
-                        self?.appendLiveSegment(segment)
-                    }
-                }
-                )
-                }
-
-                let transcriptSRTs = reports.flatMap(\.outputFiles).filter {
-                    $0.pathExtension.lowercased() == "srt"
-                }
-                let translationSources = transcriptSRTs + subtitleInputs
-                if let translationContext, !translationSources.isEmpty {
-                    let trimmedOutput = snapshot.outputDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let outputDirectory = trimmedOutput.isEmpty
-                        ? nil
-                        : URL(fileURLWithPath: PathResolver.expandingTilde(trimmedOutput))
-                    let result = try await translateTranscripts(
-                        translationSources,
-                        outputDirectory: outputDirectory,
-                        context: translationContext,
-                        snapshot: snapshot
+                if let modelPlan {
+                    try await transcribe(
+                        batchInputs, modelPlan: modelPlan, snapshot: snapshot,
+                        awaitsCoreMLConfirmation: awaitsCoreMLConfirmation
                     )
-                    translatedFiles = result.files
-                } else if !subtitleInputs.isEmpty, !snapshot.translation.isEnabled {
-                    appendLog(L.tr("translation.log.subtitles_skipped", subtitleInputs.count))
                 }
-            }
 
-            let noSpeechInputFiles = hasMedia && snapshot.vadSettings.isEnabled
-                ? reports.indices.filter {
-                    !reports[$0].outputFiles.isEmpty && !reports[$0].containsTranscriptContent
-                }.map { mediaInputs[$0] }
-                : []
-            successCount = hasMedia ? mediaInputs.count - noSpeechInputFiles.count : subtitleInputs.count
-            if let whisperCommand = reports.first?.whisperCommand {
-                appendLog(L.tr("log.whisper_command", whisperCommand))
-            }
-            for (index, report) in reports.enumerated() {
-                completedInputStems.insert(mediaInputs[index].deletingPathExtension().lastPathComponent)
-                appendLog(L.tr("log.completed_file", mediaInputs[index].lastPathComponent))
-                appendLog(L.tr("log.output_directory", batchInputs[index].outputDirectory.path))
-                appendLog(L.tr("log.audio_preparation_command", report.audioPreparationCommand))
-                if !report.outputFiles.isEmpty {
-                    appendLog(L.tr("log.generated_files"))
-                    for outputFile in report.outputFiles {
-                        appendLog("  \(outputFile.path)")
+                let jobs = (mediaInputs + subtitleInputs).compactMap { input -> TranslationJob? in
+                    translationJob(for: input, outputs: outputs)
+                }
+                if let context {
+                    let startProgress = batchInputs.isEmpty ? 0.0 : 0.85
+                    for (index, job) in jobs.enumerated() {
+                        activePhase = .translatingFiles(currentIndex: index, totalFiles: jobs.count)
+                        currentInputID = job.input
+                        currentStageDescription = L.tr("stage.translating")
+                        currentFileProgress = 0
+                        statusText = L.tr("translation.status.file", index + 1, jobs.count, job.input.lastPathComponent)
+                        try await translate(job, context: context, progress: (startProgress, index, jobs.count))
                     }
+                } else if let translationSetupFailure {
+                    for job in jobs { recordFailure(translationSetupFailure, for: job.input) }
                 }
             }
-            let transcriptFiles = reports.flatMap(\.outputFiles)
-            let translationSources = transcriptFiles.filter {
-                $0.pathExtension.lowercased() == "srt"
-            } + subtitleInputs
-            installPreviewFiles(
-                from: reports,
-                translatedFiles: translatedFiles,
-                subtitleInputs: subtitleInputs
-            )
-            // Success comes only from the service returning normally; the
-            // output list is exactly what the reports confirmed on disk.
-            let outputFiles = transcriptFiles + translatedFiles
-            lastRunOutputFiles = outputFiles
-            selectedResultFileID = translatedFiles.first ?? outputFiles.first
-            if !hasMedia, !translationSources.isEmpty, translatedFiles.isEmpty {
-                failureCount = totalFiles
-                successCount = 0
-                lastOutcome = .failed(summary: L.tr("translation.error.all_failed"))
-            } else if noSpeechInputFiles.isEmpty {
-                lastOutcome = .succeeded(inputFileCount: totalFiles, outputFiles: outputFiles)
-            } else {
-                noSpeechFileNames = noSpeechInputFiles.map(\.lastPathComponent)
-                for fileName in noSpeechFileNames {
-                    appendLog(L.tr("log.vad_no_speech_file", fileName))
-                }
-                lastOutcome = .noSpeech(fileNames: noSpeechFileNames, outputFiles: outputFiles)
-            }
-            if !reports.isEmpty {
-                recordHistoryEntries(
-                    reports: reports,
-                    inputFiles: mediaInputs,
-                    outputDirectories: batchInputs.map(\.outputDirectory),
-                    durationSeconds: Date().timeIntervalSince(runStartedAt)
-                )
-            }
+            try Task.checkCancellation()
         } catch is CancellationError {
             wasCancelled = true
             appendLog(L.tr("log.cancelled"))
-            lastOutcome = .cancelled
         } catch {
-            failureCount = totalFiles
-            currentFileProgress = 1
-            currentStageDescription = L.tr("stage.failed")
-            appendLog(L.tr("log.failed_batch"))
-            appendLog(error.localizedDescription)
-            lastOutcome = .failed(summary: error.localizedDescription)
+            for input in snapshot.inputFiles where runFileResults[input]?.state == .pending
+                || runFileResults[input]?.state == .working {
+                recordFailure(error.localizedDescription, for: input)
+            }
         }
-
-        appendLog(String(repeating: "-", count: 72))
 
         if wasCancelled {
+            for input in snapshot.inputFiles where runFileResults[input]?.state == .pending
+                || runFileResults[input]?.state == .working {
+                runFileResults[input]?.state = .cancelled
+            }
+        }
+        await finishRun(snapshot, batchInputs: batchInputs, startedAt: runStartedAt, cancelled: wasCancelled)
+    }
+
+    private func finishRun(
+        _ snapshot: AppConfigurationSnapshot, batchInputs: [BatchTranscriptionInput],
+        startedAt: Date, cancelled: Bool
+    ) async {
+        let results = snapshot.inputFiles.compactMap { runFileResults[$0] }
+        let outputFiles = results.flatMap { $0.transcription?.outputFiles ?? [] }
+            + results.compactMap { $0.translation?.outputURL }
+        let successful = results.filter { $0.state == .done }.count
+        let failures = results.compactMap(\.failure)
+        let noSpeech = snapshot.inputFiles.filter { runFileResults[$0]?.state == .noSpeech }
+        let recordedInputs = batchInputs.filter { runFileResults[$0.inputURL]?.transcription?.outputFiles.isEmpty == false }
+        recordHistoryEntries(
+            reports: recordedInputs.compactMap { runFileResults[$0.inputURL]?.transcription },
+            inputFiles: recordedInputs.map(\.inputURL),
+            outputDirectories: recordedInputs.map(\.outputDirectory),
+            durationSeconds: Date().timeIntervalSince(startedAt)
+        )
+        lastRunOutputFiles = outputFiles
+        selectedResultFileID = results.compactMap { $0.translation?.outputURL }.first ?? outputFiles.first
+        installPreviewFiles(snapshot.inputFiles.compactMap { input in
+            guard let result = runFileResults[input] else { return nil }
+            return result.translation?.outputURL
+                ?? result.transcription?.outputFiles.first { $0.pathExtension.lowercased() == "srt" }
+        })
+
+        if cancelled {
+            lastOutcome = .cancelled
             statusText = L.tr("status.cancelled")
-            currentStageDescription = L.tr("status.cancelled")
-        } else if !noSpeechFileNames.isEmpty {
-            statusText = L.tr("result.no_speech.bar", noSpeechFileNames.count)
-            currentStageDescription = L.tr("result.no_speech.title")
+            currentStageDescription = statusText
+        } else {
             currentFileProgress = 1
             overallProgress = 1
-        } else {
-            if snapshot.translation.isEnabled, lastTranslationFailureCount > 0 {
-                statusText = L.tr("translation.status.completed_with_failures", lastTranslationFailureCount)
+            if let firstFailure = failures.first {
+                if successful > 0 || !outputFiles.isEmpty {
+                    lastOutcome = .partiallySucceeded(
+                        successCount: successful, failureCount: failures.count, outputFiles: outputFiles
+                    )
+                } else {
+                    lastOutcome = .failed(summary: firstFailure)
+                }
+                statusText = L.tr("log.completed_summary", successful, failures.count)
+                currentStageDescription = L.tr("stage.processing_finished")
+            } else if !noSpeech.isEmpty {
+                lastOutcome = .noSpeech(fileNames: noSpeech.map(\.lastPathComponent), outputFiles: outputFiles)
+                statusText = L.tr("result.no_speech.bar", noSpeech.count)
+                currentStageDescription = L.tr("result.no_speech.title")
             } else {
-                statusText = L.tr("log.completed_summary", successCount, failureCount)
+                lastOutcome = .succeeded(inputFileCount: successful, outputFiles: outputFiles)
+                statusText = lastTranslationFailureCount > 0
+                    ? L.tr("translation.status.completed_with_failures", lastTranslationFailureCount)
+                    : L.tr("log.completed_summary", successful, 0)
+                currentStageDescription = L.tr("stage.all_done")
             }
-            currentStageDescription = failureCount == 0 ? L.tr("stage.all_done") : L.tr("stage.processing_finished")
-            currentFileProgress = snapshot.inputFiles.isEmpty ? 0 : 1
-            overallProgress = snapshot.inputFiles.isEmpty ? 0 : 1
         }
         await finishTranscriptionRun(
-            successCount: successCount,
-            failureCount: failureCount,
-            wasCancelled: wasCancelled
+            successCount: successful, failureCount: failures.count, noSpeechCount: noSpeech.count,
+            wasCancelled: cancelled
         )
+    }
+
+    private func recordFailure(_ reason: String, for input: URL) {
+        runFileResults[input]?.state = .failed(reason)
+        appendLog(L.tr("log.input_failed", input.path, reason))
     }
 
     // MARK: - Translation stage
@@ -1493,383 +1395,289 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Translates every whisper-produced SRT in order. A failed file is logged
-    /// and skipped: the transcript itself is still a successful result.
-    /// Transcribes one media file at a time and starts translating each SRT as
-    /// soon as it exists, while the next file is still on the GPU. This is the
-    /// "translate while transcribing" mode; translation files run at most
-    /// `maxInFlight` at a time so API providers are not flooded.
+    private func transcribe(
+        _ inputs: [BatchTranscriptionInput],
+        modelPlan: RuntimeModelPlan,
+        snapshot: AppConfigurationSnapshot,
+        awaitsCoreMLConfirmation: Bool,
+        pipelinePosition: (index: Int, count: Int)? = nil
+    ) async throws {
+        let transcribeWeight = snapshot.translation.isEnabled ? 0.85 : 1.0
+        let reports = try await TranscriptionService().transcribeBatch(
+            inputs: inputs,
+            whisperCLIPath: snapshot.whisperCLIPath,
+            modelPath: modelPlan.executionModelPath,
+            formats: snapshot.outputFormats,
+            sourceLanguage: snapshot.sourceLanguage,
+            translatesToEnglish: snapshot.translatesToEnglish,
+            usesTextContext: snapshot.usesTextContext,
+            vadSettings: snapshot.vadSettings,
+            onInputStageChange: { [weak self] index, stage in
+                await self?.updateAudioPreparation(
+                    input: inputs[index].inputURL, index: index, count: inputs.count,
+                    fraction: stage == .preparing ? 0 : nil,
+                    stage: stage.description, pipelinePosition: pipelinePosition, weight: transcribeWeight
+                )
+            },
+            onInputAudioProgress: { [weak self] index, fraction in
+                await self?.updateAudioPreparation(
+                    input: inputs[index].inputURL, index: index, count: inputs.count,
+                    fraction: fraction,
+                    stage: L.tr("stage.extracting_audio_progress", Int((fraction * 100).rounded())),
+                    pipelinePosition: pipelinePosition, weight: transcribeWeight
+                )
+            },
+            onInputFailure: { [weak self] index, failure in
+                await self?.recordFailure(failure, for: inputs[index].inputURL)
+            },
+            onStageChange: { [weak self] stage in
+                await self?.updateTranscriptionStage(
+                    stage, inputs: inputs, pipelinePosition: pipelinePosition, weight: transcribeWeight
+                )
+            },
+            onLog: { [weak self] line in
+                await self?.recordTranscriptionLog(line, expectsCoreML: awaitsCoreMLConfirmation)
+            },
+            onTranscriptionProgress: { [weak self] progress in
+                await self?.updateTranscriptionProgress(
+                    progress, pipelinePosition: pipelinePosition, weight: transcribeWeight
+                )
+            },
+            onSegment: { [weak self] segment in await self?.appendLiveSegment(segment) }
+        )
+        if let report = reports.first(where: { !$0.whisperCommand.isEmpty }) {
+            appendLog(L.tr("log.whisper_command", report.whisperCommand))
+        }
+        for (input, report) in zip(inputs, reports) {
+            let id = input.inputURL
+            runFileResults[id]?.transcription = report
+            if report.failure != nil { continue }
+            if snapshot.vadSettings.isEnabled, !report.containsTranscriptContent {
+                runFileResults[id]?.state = .noSpeech
+                appendLog(L.tr("log.vad_no_speech_file", id.lastPathComponent))
+            } else {
+                runFileResults[id]?.state = snapshot.translation.isEnabled ? .pending : .done
+            }
+            appendLog(L.tr("log.completed_file", id.lastPathComponent))
+            appendLog(L.tr("log.output_directory", input.outputDirectory.path))
+            appendLog(L.tr("log.audio_preparation_command", report.audioPreparationCommand))
+            if !report.outputFiles.isEmpty {
+                appendLog(L.tr("log.generated_files"))
+                for file in report.outputFiles { appendLog("  \(file.path)") }
+            }
+        }
+    }
+
+    private func updateAudioPreparation(
+        input: URL, index: Int, count: Int, fraction: Double?, stage: String,
+        pipelinePosition: (index: Int, count: Int)?, weight: Double
+    ) {
+        runFileResults[input]?.state = .working
+        currentInputID = input
+        currentStageDescription = stage
+        currentFileProgress = fraction.map { 0.03 + 0.15 * $0 } ?? 0.03
+
+        if let position = pipelinePosition {
+            activePhase = .pipelined(currentIndex: position.index, totalFiles: position.count,
+                                      translatedFiles: translatedFileCount)
+            statusText = L.tr("pipeline.status.file", position.index + 1, position.count, translatedFileCount)
+            updatePipelineProgress(position, fraction: currentFileProgress)
+        } else {
+            activePhase = .preparingInputs(currentIndex: index, total: count)
+            statusText = L.tr("status.processing", index + 1, count)
+            let preparation = (Double(index) + (currentFileProgress - 0.03) / 0.15) / Double(count)
+            overallProgress = max(overallProgress, preparation * 0.18 * weight)
+        }
+    }
+
+    private func updateTranscriptionStage(
+        _ stage: TranscriptionStage, inputs: [BatchTranscriptionInput],
+        pipelinePosition: (index: Int, count: Int)?, weight: Double
+    ) {
+        currentStageDescription = stage.description
+        switch stage {
+        case .transcribing:
+            if pipelinePosition == nil {
+                let activeFiles = inputs.filter { runFileResults[$0.inputURL]?.state == .working }
+                activePhase = .transcribingBatch(totalFiles: activeFiles.count)
+                statusText = L.tr("stage.transcribing_batch", activeFiles.count)
+                currentInputID = activeFiles.count == 1 ? activeFiles.first?.inputURL : nil
+            }
+            currentFileProgress = 0.18
+        case .finished:
+            currentTranscriptionProgress = 1
+            currentFileProgress = 1
+            if let pipelinePosition {
+                updatePipelineProgress(pipelinePosition, fraction: 1)
+            } else {
+                overallProgress = weight
+            }
+        default:
+            break
+        }
+    }
+
+    private func updateTranscriptionProgress(
+        _ progress: Double, pipelinePosition: (index: Int, count: Int)?, weight: Double
+    ) {
+        currentTranscriptionProgress = progress
+        currentStageDescription = L.tr("stage.transcribing_progress", Int(progress * 100))
+        currentFileProgress = 0.18 + 0.82 * progress
+        if let pipelinePosition {
+            updatePipelineProgress(pipelinePosition, fraction: currentFileProgress)
+        } else {
+            overallProgress = max(overallProgress, currentFileProgress * weight)
+        }
+    }
+
+    private func updatePipelineProgress(_ position: (index: Int, count: Int), fraction: Double) {
+        let transcriptionProgress = (Double(position.index) + fraction) / Double(position.count)
+        overallProgress = max(overallProgress, 0.85 * transcriptionProgress)
+    }
+
+    private func recordTranscriptionLog(_ line: String, expectsCoreML: Bool) {
+        observeRuntimeAccelerationLog(line, expectedCoreML: expectsCoreML)
+        appendLog(line)
+    }
+
+    private struct TranslationJob: Sendable {
+        let input: URL
+        let source: URL
+        let destination: URL
+    }
+
+    private func translationJob(for input: URL, outputs: [URL: PlannedFileOutputs]) -> TranslationJob? {
+        guard let result = runFileResults[input], result.failure == nil, result.state != .noSpeech,
+              let output = outputs[input]?.translationFile else { return nil }
+
+        if input.pathExtension.lowercased() == "srt" {
+            return TranslationJob(input: input, source: input, destination: output)
+        }
+        guard let source = result.transcription?.outputFiles.first(where: { $0.pathExtension == "srt" }) else {
+            return nil
+        }
+        return TranslationJob(input: input, source: source, destination: output)
+    }
+
     private func transcribeAndTranslatePipelined(
-        mediaInputs: [URL],
         batchInputs: [BatchTranscriptionInput],
         subtitleInputs: [URL],
-        service: TranscriptionService,
+        outputs: [URL: PlannedFileOutputs],
         modelPlan: RuntimeModelPlan,
         context: TranslationContext,
         snapshot: AppConfigurationSnapshot,
         awaitsCoreMLConfirmation: Bool
-    ) async throws -> (reports: [TranscriptionReport], translatedFiles: [URL]) {
-        let mediaCount = mediaInputs.count
-        let trimmedOutput = snapshot.outputDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let outputDirectory = trimmedOutput.isEmpty
-            ? nil
-            : URL(fileURLWithPath: PathResolver.expandingTilde(trimmedOutput))
-        let maxInFlight = snapshot.translation.backend == .api ? 2 : 1
+    ) async throws {
+        let maxInFlight = context.settings.backend == .api ? 2 : 1
+        let mediaCount = batchInputs.count
+        let totalFiles = subtitleInputs.count + mediaCount
 
-        var reports: [TranscriptionReport] = []
-        var translatedFiles: [URL] = []
-        var failures = 0
-        var tasks: [Task<(URL?, Int), Never>] = []
-        defer { tasks.forEach { $0.cancel() } }
-
-        func record(_ result: (URL?, Int)) {
-            if let url = result.0 {
-                translatedFiles.append(url)
-            }
-            failures += result.1
-        }
-
-        func enqueue(_ srt: URL) {
-            let task = Task { [self] in
-                await translateOneFile(
-                    srt,
-                    context: context,
-                    snapshot: snapshot,
-                    outputDirectory: outputDirectory
-                )
-            }
-            tasks.append(task)
-        }
-
-        func drainIfNeeded() async throws {
-            while tasks.count >= maxInFlight {
-                let task = tasks.removeFirst()
-                record(await task.value)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            var inFlight = 0
+            var submitted = 0
+            for index in 0..<totalFiles {
                 try Task.checkCancellation()
+                let input: URL
+                if index < subtitleInputs.count {
+                    input = subtitleInputs[index]
+                } else {
+                    let mediaIndex = index - subtitleInputs.count
+                    let item = batchInputs[mediaIndex]
+                    input = item.inputURL
+                    try await transcribe(
+                        [item], modelPlan: modelPlan, snapshot: snapshot,
+                        awaitsCoreMLConfirmation: awaitsCoreMLConfirmation, pipelinePosition: (mediaIndex, mediaCount)
+                    )
+                }
+
+                guard let job = translationJob(for: input, outputs: outputs) else { continue }
+                if inFlight == maxInFlight {
+                    try await group.next()
+                    inFlight -= 1
+                }
+                try Task.checkCancellation()
+                group.addTask { try await self.translate(job, context: context) }
+                submitted += 1
+                inFlight += 1
+            }
+
+            currentInputID = nil
+            currentStageDescription = L.tr("stage.translating")
+            while inFlight > 0 {
+                let completed = submitted - inFlight
+                activePhase = .translatingFiles(currentIndex: completed, totalFiles: submitted)
+                statusText = L.tr("pipeline.status.wait", inFlight)
+                overallProgress = 0.85 + 0.15 * Double(completed) / Double(submitted)
+                try await group.next()
+                inFlight -= 1
             }
         }
-
-        for srt in subtitleInputs {
-            try Task.checkCancellation()
-            enqueue(srt)
-            try await drainIfNeeded()
-        }
-
-        for (index, input) in mediaInputs.enumerated() {
-            try Task.checkCancellation()
-            activePhase = .pipelined(
-                currentIndex: index,
-                totalFiles: mediaCount,
-                translatedFiles: pipelinedTranslatedFiles
-            )
-            statusText = L.tr(
-                "pipeline.status.file",
-                index + 1,
-                mediaCount,
-                pipelinedTranslatedFiles
-            )
-            currentFileName = input.lastPathComponent
-            currentFileProgress = 0
-
-            let fileReports = try await service.transcribeBatch(
-                inputs: [batchInputs[index]],
-                whisperCLIPath: snapshot.whisperCLIPath,
-                modelPath: modelPlan.executionModelPath,
-                formats: snapshot.outputFormats,
-                sourceLanguage: snapshot.sourceLanguage,
-                translatesToEnglish: snapshot.translatesToEnglish,
-                usesTextContext: snapshot.usesTextContext,
-                vadSettings: snapshot.vadSettings,
-                onInputStageChange: { [weak self] _, stage in
-                    await MainActor.run {
-                        guard let self else { return }
-                        self.activePhase = .pipelined(
-                            currentIndex: index,
-                            totalFiles: mediaCount,
-                            translatedFiles: self.pipelinedTranslatedFiles
-                        )
-                        self.statusText = L.tr(
-                            "pipeline.status.file",
-                            index + 1,
-                            mediaCount,
-                            self.pipelinedTranslatedFiles
-                        )
-                        self.currentFileName = input.lastPathComponent
-                        switch stage {
-                        case .preparing:
-                            self.currentStageDescription = stage.description
-                            self.currentFileProgress = 0.03
-                        case .extractingAudio:
-                            self.currentStageDescription = stage.description
-                            self.currentFileProgress = max(self.currentFileProgress, 0.12)
-                        default:
-                            break
-                        }
-                        self.overallProgress = self.pipelineProgress(
-                            fileIndex: index,
-                            mediaCount: mediaCount,
-                            fileFraction: self.currentFileProgress,
-                            translatedFiles: self.pipelinedTranslatedFiles
-                        )
-                    }
-                },
-                onInputAudioProgress: { [weak self] index, fraction in
-                    await MainActor.run {
-                        guard let self else { return }
-                        self.currentStageDescription = L.tr(
-                            "stage.extracting_audio_progress",
-                            Int((fraction * 100).rounded())
-                        )
-                        // Real extraction progress replaces the 12% stage floor.
-                        self.currentFileProgress = 0.03 + 0.15 * fraction
-                        self.overallProgress = self.pipelineProgress(
-                            fileIndex: index,
-                            mediaCount: mediaCount,
-                            fileFraction: self.currentFileProgress,
-                            translatedFiles: self.pipelinedTranslatedFiles
-                        )
-                    }
-                },
-                onStageChange: { [weak self] stage in
-                    await MainActor.run {
-                        guard let self else { return }
-                        switch stage {
-                        case .transcribing:
-                            self.activePhase = .pipelined(
-                                currentIndex: index,
-                                totalFiles: mediaCount,
-                                translatedFiles: self.pipelinedTranslatedFiles
-                            )
-                            self.statusText = L.tr(
-                                "pipeline.status.file",
-                                index + 1,
-                                mediaCount,
-                                self.pipelinedTranslatedFiles
-                            )
-                            self.currentStageDescription = stage.description
-                            self.currentFileProgress = max(self.currentFileProgress, 0.18)
-                        case .finished:
-                            self.currentStageDescription = stage.description
-                            self.currentTranscriptionProgress = 1
-                            self.currentFileProgress = 1
-                            self.overallProgress = self.pipelineProgress(
-                                fileIndex: index + 1,
-                                mediaCount: mediaCount,
-                                fileFraction: 0,
-                                translatedFiles: self.pipelinedTranslatedFiles
-                            )
-                        default:
-                            break
-                        }
-                    }
-                },
-                onLog: { [weak self] line in
-                    await MainActor.run {
-                        self?.observeRuntimeAccelerationLog(line, expectedCoreML: awaitsCoreMLConfirmation)
-                        self?.appendLog(line)
-                    }
-                },
-                onTranscriptionProgress: { [weak self] progress in
-                    await MainActor.run {
-                        guard let self else { return }
-                        self.currentTranscriptionProgress = progress
-                        self.currentStageDescription = L.tr("stage.transcribing_progress", Int(progress * 100))
-                        self.currentFileProgress = max(0.18, 0.18 + 0.82 * progress)
-                        self.overallProgress = self.pipelineProgress(
-                            fileIndex: index,
-                            mediaCount: mediaCount,
-                            fileFraction: self.currentFileProgress,
-                            translatedFiles: self.pipelinedTranslatedFiles
-                        )
-                    }
-                },
-                onSegment: { [weak self] segment in
-                    await MainActor.run {
-                        self?.appendLiveSegment(segment)
-                    }
-                }
-            )
-
-            if let report = fileReports.first {
-                reports.append(report)
-                completedInputStems.insert(input.deletingPathExtension().lastPathComponent)
-                if let srt = report.outputFiles.first(where: { $0.pathExtension.lowercased() == "srt" }) {
-                    enqueue(srt)
-                    try await drainIfNeeded()
-                }
-            }
-        }
-
-        let translationTotal = mediaCount + subtitleInputs.count
-        activePhase = .translatingFiles(
-            currentIndex: translatedFiles.count,
-            totalFiles: translationTotal
-        )
-        statusText = L.tr("pipeline.status.wait", tasks.count)
-        currentFileName = ""
-        while !tasks.isEmpty {
-            let task = tasks.removeFirst()
-            record(await task.value)
-            try Task.checkCancellation()
-            activePhase = .translatingFiles(
-                currentIndex: translatedFiles.count,
-                totalFiles: translationTotal
-            )
-        }
-
-        if failures > 0 {
-            appendLog(L.tr("pipeline.log.failed_files", failures))
-        }
-        return (reports, translatedFiles)
     }
 
-    private func pipelineProgress(
-        fileIndex: Int,
-        mediaCount: Int,
-        fileFraction: Double,
-        translatedFiles: Int
-    ) -> Double {
-        guard mediaCount > 0 else { return 0 }
-        let transcription = min((Double(fileIndex) + fileFraction) / Double(mediaCount), 1)
-        let translation = min(Double(translatedFiles) / Double(mediaCount), 1)
-        return min(0.98, transcription * 0.9 + translation * 0.1)
-    }
-
-    private func translateOneFile(
-        _ srt: URL,
+    private func translate(
+        _ job: TranslationJob,
         context: TranslationContext,
-        snapshot: AppConfigurationSnapshot,
-        outputDirectory: URL?
-    ) async -> (URL?, Int) {
+        progress: (start: Double, index: Int, total: Int)? = nil
+    ) async throws {
+        try Task.checkCancellation()
         let service = SRTTranslationService(client: context.client)
-        appendLog(L.tr("translation.log.file", srt.lastPathComponent))
+        let settings = context.settings
+        let startedAt = runStartedAt
+        runFileResults[job.input]?.state = .working
+        appendLog(L.tr("translation.log.file", job.input.lastPathComponent))
+        defer {
+            if activeCueInputID == job.input {
+                activeCueInputID = nil
+                activeCueProgress = nil
+            }
+        }
         do {
             let outcome = try await service.translateFile(
-                source: srt,
-                language: snapshot.translation.targetLanguage,
-                outputMode: snapshot.translation.outputMode,
-                polish: snapshot.translation.polish,
-                suffix: snapshot.translation.suffix,
-                workers: snapshot.translation.workers,
-                polishWorkers: snapshot.translation.backend == .api
-                    ? min(snapshot.translation.workers, Spec.defaultPolishWorkers)
-                    : 1,
-                outputDirectory: outputDirectory,
-                onProgress: { cue in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isRunning else { return }
-                        self.activeCueProgress = CueProgress(
-                            fileName: srt.lastPathComponent,
-                            stage: cue.stage,
-                            completed: cue.completed,
-                            total: cue.total,
-                            successCount: cue.successCount,
-                            errorCount: cue.errorCount
-                        )
-                        self.currentStageDescription = cue.stage == .translating
-                            ? L.tr("stage.translating_progress", cue.completed, cue.total)
-                            : L.tr("stage.polishing_progress", cue.completed, cue.total)
+                source: job.source,
+                language: settings.targetLanguage,
+                outputMode: settings.outputMode,
+                polish: settings.polish,
+                workers: settings.workers,
+                polishWorkers: settings.backend == .api ? min(settings.workers, Spec.defaultPolishWorkers) : 1,
+                plannedOutput: job.destination,
+                onProgress: { [weak self] cue in
+                    Task { @MainActor in
+                        guard let self, self.runStartedAt == startedAt,
+                              self.runFileResults[job.input]?.state == .working else { return }
+                        self.updateCueProgress(cue, input: job.input, progress: progress)
                     }
                 }
             )
-            lastTranslationCount += outcome.translatedCount
-            lastTranslationFailureCount += outcome.errorCount
-            pipelinedTranslatedFiles += 1
-            translatedFileCount += 1
-            completedInputStems.insert(srt.deletingPathExtension().lastPathComponent)
-            appendLog(L.tr(
-                "translation.log.done",
-                outcome.outputURL.lastPathComponent,
-                outcome.translatedCount,
-                outcome.cueCount
-            ))
-            return (outcome.outputURL, 0)
+            runFileResults[job.input]?.translation = outcome
+            runFileResults[job.input]?.state = .done
+            appendLog(L.tr("translation.log.done", outcome.outputURL.lastPathComponent,
+                           outcome.translatedCount, outcome.cueCount))
         } catch is CancellationError {
-            return (nil, 1)
+            throw CancellationError()
         } catch {
-            lastTranslationFailureCount += 1
-            failedInputStems.insert(srt.deletingPathExtension().lastPathComponent)
-            appendLog(L.tr("translation.log.failed", srt.lastPathComponent, error.localizedDescription))
-            return (nil, 1)
+            try Task.checkCancellation()
+            recordFailure(error.localizedDescription, for: job.input)
         }
     }
 
-    private func translateTranscripts(
-        _ srtFiles: [URL],
-        outputDirectory: URL?,
-        context: TranslationContext,
-        snapshot: AppConfigurationSnapshot
-    ) async throws -> (files: [URL], failures: Int) {
-        let service = SRTTranslationService(client: context.client)
-        var files: [URL] = []
-        var failures = 0
-        let total = srtFiles.count
-
-        for (index, srt) in srtFiles.enumerated() {
-            try Task.checkCancellation()
-            activePhase = .translatingFiles(currentIndex: index, totalFiles: total)
-            currentFileName = srt.lastPathComponent
-            currentStageDescription = L.tr("stage.translating")
-            currentFileProgress = 0
-            statusText = L.tr("translation.status.file", index + 1, total, srt.lastPathComponent)
-            appendLog(L.tr("translation.log.file", srt.lastPathComponent))
-
-            do {
-                let outcome = try await service.translateFile(
-                    source: srt,
-                    language: snapshot.translation.targetLanguage,
-                    outputMode: snapshot.translation.outputMode,
-                    polish: snapshot.translation.polish,
-                    suffix: snapshot.translation.suffix,
-                    workers: snapshot.translation.workers,
-                    polishWorkers: snapshot.translation.backend == .api
-                        ? min(snapshot.translation.workers, Spec.defaultPolishWorkers)
-                        : 1,
-                    outputDirectory: outputDirectory,
-                    onProgress: { cue in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.isRunning else { return }
-                            let named = CueProgress(
-                                fileName: srt.lastPathComponent,
-                                stage: cue.stage,
-                                completed: cue.completed,
-                                total: cue.total,
-                                successCount: cue.successCount,
-                                errorCount: cue.errorCount
-                            )
-                            self.activeCueProgress = named
-                            let fraction = cue.fraction
-                            self.currentFileProgress = fraction
-                            self.overallProgress = 0.85 + 0.15 * ((Double(index) + fraction) / Double(max(total, 1)))
-                            self.currentStageDescription = cue.stage == .translating
-                                ? L.tr("stage.translating_progress", cue.completed, cue.total)
-                                : L.tr("stage.polishing_progress", cue.completed, cue.total)
-                        }
-                    }
-                )
-                files.append(outcome.outputURL)
-                translatedFileCount += 1
-                completedInputStems.insert(srt.deletingPathExtension().lastPathComponent)
-                activeCueProgress = nil
-                lastTranslationCount += outcome.translatedCount
-                lastTranslationFailureCount += outcome.errorCount
-                appendLog(L.tr(
-                    "translation.log.done",
-                    outcome.outputURL.lastPathComponent,
-                    outcome.translatedCount,
-                    outcome.cueCount
-                ))
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                failures += 1
-                lastTranslationFailureCount += 1
-                failedInputStems.insert(srt.deletingPathExtension().lastPathComponent)
-                appendLog(L.tr("translation.log.failed", srt.lastPathComponent, error.localizedDescription))
-            }
+    private func updateCueProgress(
+        _ cue: CueProgress, input: URL, progress: (start: Double, index: Int, total: Int)?
+    ) {
+        activeCueInputID = input
+        activeCueProgress = CueProgress(
+            fileName: input.lastPathComponent, stage: cue.stage, completed: cue.completed,
+            total: cue.total, successCount: cue.successCount, errorCount: cue.errorCount
+        )
+        guard case .translatingFiles = activePhase else { return }
+        currentInputID = input
+        currentStageDescription = cue.stage == .translating
+            ? L.tr("stage.translating_progress", cue.completed, cue.total)
+            : L.tr("stage.polishing_progress", cue.completed, cue.total)
+        currentFileProgress = cue.fraction
+        if let progress {
+            let fraction = (Double(progress.index) + cue.fraction) / Double(progress.total)
+            overallProgress = max(overallProgress, progress.start + (1 - progress.start) * fraction)
         }
-
-        return (files, failures)
     }
 
     private func observeRuntimeAccelerationLog(_ line: String, expectedCoreML: Bool) {
@@ -1886,31 +1694,11 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func installPreviewFiles(
-        from reports: [TranscriptionReport],
-        translatedFiles: [URL],
-        subtitleInputs: [URL]
-    ) {
-        var files: [TranscriptPreviewFile] = []
-        let transcriptSRTs = reports.flatMap(\.outputFiles).filter { $0.pathExtension.lowercased() == "srt" }
-        let candidates: [URL]
-        if !translatedFiles.isEmpty {
-            candidates = translatedFiles
-        } else if !transcriptSRTs.isEmpty {
-            candidates = transcriptSRTs
-        } else {
-            candidates = subtitleInputs
+    private func installPreviewFiles(_ candidates: [URL]) {
+        previewFiles = candidates.map { output in
+            TranscriptPreviewFile(id: output, url: output, displayName: output.lastPathComponent)
         }
-        files.reserveCapacity(candidates.count)
-        for output in candidates {
-            files.append(TranscriptPreviewFile(
-                id: output,
-                url: output,
-                displayName: output.lastPathComponent
-            ))
-        }
-        guard let last = files.last else { return }
-        previewFiles = files
+        guard let last = previewFiles.last else { return }
         selectedPreviewFileID = last.id
         loadPreviewSegments(for: last.id)
     }
@@ -2037,6 +1825,7 @@ final class AppModel: ObservableObject {
     private func finishTranscriptionRun(
         successCount: Int = 0,
         failureCount: Int = 0,
+        noSpeechCount: Int = 0,
         wasCancelled: Bool = false
     ) async {
         liveSegments = []
@@ -2044,6 +1833,7 @@ final class AppModel: ObservableObject {
             lastRunDuration = Date().timeIntervalSince(startedAt)
         }
         runStartedAt = nil
+        activeCueInputID = nil
         activeCueProgress = nil
         isRunning = false
         isCancelling = false
@@ -2055,6 +1845,7 @@ final class AppModel: ObservableObject {
         await completionNotifier.notifyBatchFinished(
             successCount: successCount,
             failureCount: failureCount,
+            noSpeechCount: noSpeechCount,
             wasCancelled: wasCancelled
         )
     }

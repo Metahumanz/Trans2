@@ -28,9 +28,26 @@ enum ActiveRunPhase: Equatable {
 /// implies `.succeeded`.
 enum TaskOutcome: Equatable {
     case succeeded(inputFileCount: Int, outputFiles: [URL])
+    case partiallySucceeded(successCount: Int, failureCount: Int, outputFiles: [URL])
     case noSpeech(fileNames: [String], outputFiles: [URL])
     case failed(summary: String)
     case cancelled
+}
+
+struct RunFileResult {
+    enum State: Equatable {
+        case pending, working, done, noSpeech, skipped, cancelled
+        case failed(String)
+    }
+
+    var state: State = .pending
+    var transcription: TranscriptionReport?
+    var translation: SRTTranslationOutcome?
+
+    var failure: String? {
+        if case let .failed(reason) = state { return reason }
+        return nil
+    }
 }
 
 /// Readiness of the transcription environment (CLI and model are blockers;

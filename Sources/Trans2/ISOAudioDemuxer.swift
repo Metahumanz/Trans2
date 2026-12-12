@@ -34,6 +34,7 @@ struct ISOAudioTrack: Sendable {
     let chunkSampleCounts: [Int]
     /// Byte length of every chunk (parallel to `chunkOffsets`).
     let chunkLengths: [Int]
+    var hasConstantPacketTiming = false
 
     var totalAudioBytes: Int {
         sampleSizes.reduce(0, +)
@@ -64,11 +65,11 @@ struct ISOAudioTrack: Sendable {
             // HE-AAC (SBR/PS) needs an explicit extension; let AVFoundation handle it.
             throw ISOAudioError.unsupportedLayout("AAC object type \(objectType)")
         }
-        guard sampleRateIndex != 15 else {
-            throw ISOAudioError.unsupportedLayout("explicit sample rate")
+        guard sampleRateIndex < 13 else {
+            throw ISOAudioError.unsupportedLayout("unsupported AAC sample rate")
         }
-        guard channelConfig != 0 else {
-            throw ISOAudioError.unsupportedLayout("channel configuration 0")
+        guard (1...7).contains(channelConfig), b1 & 0x04 == 0 else {
+            throw ISOAudioError.unsupportedLayout("unsupported AAC frame configuration")
         }
         return ADTSParameters(
             profile: objectType - 1,
@@ -110,13 +111,11 @@ enum ISOAudioDemuxer {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let fileSize = Int64(try handle.seekToEnd())
-        try handle.seek(toFileOffset: 0)
-
         guard let moov = try locateBox(named: "moov", in: handle, fileSize: fileSize) else {
             throw ISOAudioError.notISOContainer
         }
         let moovData = try read(handle, offset: moov.payloadStart, length: moov.payloadLength)
-        return try parseMoov(moovData)
+        return try parseMoov(moovData, fileSize: fileSize)
     }
 
     private struct BoxLocation {
@@ -143,7 +142,7 @@ enum ISOAudioDemuxer {
             } else if size == 0 {
                 size = fileSize - position
             }
-            guard size >= headerLength else { return nil }
+            guard size >= headerLength, size <= fileSize - position else { return nil }
             if type == name {
                 return BoxLocation(
                     payloadStart: position + headerLength,
@@ -157,9 +156,10 @@ enum ISOAudioDemuxer {
 
     private static func read(_ handle: FileHandle, offset: Int64, length: Int64) throws -> Data {
         guard length > 0 else { return Data() }
+        guard offset >= 0 else { throw ISOAudioError.unsupportedLayout("negative chunk offset") }
         do {
-            try handle.seek(toFileOffset: UInt64(offset))
-            return handle.readData(ofLength: Int(length))
+            try handle.seek(toOffset: UInt64(offset))
+            return try handle.read(upToCount: Int(length)) ?? Data()
         } catch {
             throw ISOAudioError.readFailed(error.localizedDescription)
         }
@@ -193,7 +193,7 @@ enum ISOAudioDemuxer {
         return result
     }
 
-    private static func parseMoov(_ data: Data) throws -> ISOAudioTrack {
+    private static func parseMoov(_ data: Data, fileSize: Int64) throws -> ISOAudioTrack {
         let root = 0..<data.count
         for trak in boxes(in: data, range: root) where trak.type == "trak" {
             guard let mdia = boxes(in: data, range: trak.payload).first(where: { $0.type == "mdia" }),
@@ -208,21 +208,30 @@ enum ISOAudioDemuxer {
                   data.ascii(handlerStart, 4) == "soun"
             else { continue }
 
-            return try parseTrack(data: data, stbl: stbl.payload)
+            let mdhd = boxes(in: data, range: mdia.payload).first { $0.type == "mdhd" }
+            let mediaTimescale = mdhd.map { box in
+                guard !box.payload.isEmpty else { return 0 }
+                let offset = box.payload.lowerBound + (data[box.payload.lowerBound] == 1 ? 20 : 12)
+                return offset + 4 <= box.payload.upperBound ? Int(data.be32(offset)) : 0
+            } ?? 0
+            return try parseTrack(data: data, stbl: stbl.payload, mediaTimescale: mediaTimescale, fileSize: fileSize)
         }
         throw ISOAudioError.noAudioTrack
     }
 
-    private static func parseTrack(data: Data, stbl: Range<Int>) throws -> ISOAudioTrack {
+    private static func parseTrack(
+        data: Data, stbl: Range<Int>, mediaTimescale: Int, fileSize: Int64
+    ) throws -> ISOAudioTrack {
         let children = boxes(in: data, range: stbl)
         func child(_ type: String) -> Box? { children.first { $0.type == type } }
 
-        guard let stsd = child("stsd") else {
-            throw ISOAudioError.unsupportedLayout("missing stsd")
+        guard let stsd = child("stsd"), stsd.payload.count >= 8,
+              data.be32(stsd.payload.lowerBound + 4) == 1 else {
+            throw ISOAudioError.unsupportedLayout("expected a single audio sample description")
         }
         let entry = try parseSampleEntry(data: data, stsd: stsd.payload)
 
-        guard let stsz = child("stsz") else {
+        guard let stsz = child("stsz"), stsz.payload.count >= 12 else {
             throw ISOAudioError.unsupportedLayout("missing stsz")
         }
         var cursor = stsz.payload.lowerBound + 4
@@ -230,19 +239,22 @@ enum ISOAudioDemuxer {
         let sampleCount = Int(data.be32(cursor + 4))
         cursor += 8
         var sampleSizes: [Int] = []
-        sampleSizes.reserveCapacity(sampleCount)
         if uniformSize == 0 {
             guard cursor + sampleCount * 4 <= stsz.payload.upperBound else {
                 throw ISOAudioError.unsupportedLayout("truncated stsz")
             }
+            sampleSizes.reserveCapacity(sampleCount)
             for index in 0..<sampleCount {
                 sampleSizes.append(Int(data.be32(cursor + index * 4)))
             }
         } else {
+            guard Int64(sampleCount) <= fileSize / Int64(uniformSize) else {
+                throw ISOAudioError.unsupportedLayout("sample sizes exceed the file size")
+            }
             sampleSizes = Array(repeating: uniformSize, count: sampleCount)
         }
 
-        guard let stsc = child("stsc") else {
+        guard let stsc = child("stsc"), stsc.payload.count >= 8 else {
             throw ISOAudioError.unsupportedLayout("missing stsc")
         }
         cursor = stsc.payload.lowerBound + 4
@@ -251,7 +263,7 @@ enum ISOAudioDemuxer {
         var stscEntries: [(firstChunk: Int, samplesPerChunk: Int)] = []
         for index in 0..<stscCount {
             let base = cursor + index * 12
-            guard base + 12 <= stsc.payload.upperBound else {
+            guard base + 12 <= stsc.payload.upperBound, data.be32(base + 8) == 1 else {
                 throw ISOAudioError.unsupportedLayout("truncated stsc")
             }
             stscEntries.append((
@@ -261,7 +273,7 @@ enum ISOAudioDemuxer {
         }
 
         var chunkOffsets: [Int64] = []
-        if let stco = child("stco") {
+        if let stco = child("stco"), stco.payload.count >= 8 {
             cursor = stco.payload.lowerBound + 4
             let count = Int(data.be32(cursor))
             cursor += 4
@@ -271,7 +283,7 @@ enum ISOAudioDemuxer {
             for index in 0..<count {
                 chunkOffsets.append(Int64(data.be32(cursor + index * 4)))
             }
-        } else if let co64 = child("co64") {
+        } else if let co64 = child("co64"), co64.payload.count >= 8 {
             cursor = co64.payload.lowerBound + 4
             let count = Int(data.be32(cursor))
             cursor += 4
@@ -292,23 +304,39 @@ enum ISOAudioDemuxer {
         chunkLengths.reserveCapacity(chunkOffsets.count)
         var sampleCursor = 0
         var entryIndex = 0
-        for chunk in 1...max(chunkOffsets.count, 1) {
-            guard chunkOffsets.count > 0 else { break }
+        guard stscEntries.first?.firstChunk == 1, !chunkOffsets.isEmpty else {
+            throw ISOAudioError.unsupportedLayout("missing audio chunk mapping")
+        }
+        for chunk in 1...chunkOffsets.count {
             while entryIndex + 1 < stscEntries.count,
                   stscEntries[entryIndex + 1].firstChunk <= chunk {
                 entryIndex += 1
             }
-            let perChunk = entryIndex < stscEntries.count ? stscEntries[entryIndex].samplesPerChunk : 1
-            var bytes = 0
-            for _ in 0..<perChunk {
-                guard sampleCursor < sampleSizes.count else { break }
-                bytes += sampleSizes[sampleCursor]
-                sampleCursor += 1
+            let perChunk = stscEntries[entryIndex].samplesPerChunk
+            guard perChunk > 0, perChunk <= sampleSizes.count - sampleCursor else {
+                throw ISOAudioError.unsupportedLayout("invalid audio chunk sample count")
             }
+            let nextSample = sampleCursor + perChunk
+            let bytes = sampleSizes[sampleCursor..<nextSample].reduce(0, +)
+            let offset = chunkOffsets[chunk - 1]
+            let previousEnd = chunk > 1 ? chunkOffsets[chunk - 2] + Int64(chunkLengths[chunk - 2]) : 0
+            guard offset >= previousEnd, offset <= fileSize, Int64(bytes) <= fileSize - offset else {
+                throw ISOAudioError.unsupportedLayout("invalid audio chunk range")
+            }
+            sampleCursor = nextSample
             chunkSampleCounts.append(perChunk)
             chunkLengths.append(bytes)
-            if chunk >= chunkOffsets.count { break }
         }
+        guard sampleCursor == sampleCount else {
+            throw ISOAudioError.unsupportedLayout("incomplete audio chunk mapping")
+        }
+
+        let constantTiming = child("ctts") == nil && child("stts").map {
+            hasConstantAACPackets(
+                data: data, timing: $0.payload, sampleCount: sampleCount,
+                mediaTimescale: mediaTimescale, sampleRate: entry.sampleRate
+            )
+        } == true
 
         return ISOAudioTrack(
             codec: entry.codec,
@@ -318,8 +346,29 @@ enum ISOAudioDemuxer {
             sampleSizes: sampleSizes,
             chunkOffsets: chunkOffsets,
             chunkSampleCounts: chunkSampleCounts,
-            chunkLengths: chunkLengths
+            chunkLengths: chunkLengths,
+            hasConstantPacketTiming: constantTiming
         )
+    }
+
+    private static func hasConstantAACPackets(
+        data: Data, timing: Range<Int>, sampleCount: Int, mediaTimescale: Int, sampleRate: Int
+    ) -> Bool {
+        guard timing.count >= 8, mediaTimescale > 0, sampleRate > 0 else { return false }
+        let entryCount = Int(data.be32(timing.lowerBound + 4))
+        guard entryCount > 0, entryCount <= (timing.count - 8) / 8 else { return false }
+        let expected = 1024 * mediaTimescale
+        var samples = 0
+        for index in 0..<entryCount {
+            let offset = timing.lowerBound + 8 + index * 8
+            let count = Int(data.be32(offset))
+            let duration = Int(data.be32(offset + 4)) * sampleRate
+            let isLastPacket = index == entryCount - 1 && count == 1
+            guard count > 0, duration > 0,
+                  duration == expected || (isLastPacket && duration < expected) else { return false }
+            samples += count
+        }
+        return samples == sampleCount
     }
 
     private struct SampleEntry {
@@ -441,7 +490,7 @@ enum ISOAudioDemuxer {
         var ranges: [(offset: Int64, end: Int64)] = []
         var index = 0
         while index < track.chunkOffsets.count {
-            var start = track.chunkOffsets[index]
+            let start = track.chunkOffsets[index]
             var end = start + Int64(track.chunkLengths[index])
             var next = index + 1
             while next < track.chunkOffsets.count,
@@ -495,7 +544,7 @@ enum ISOAudioDemuxer {
         var buffer = Data()
         buffer.reserveCapacity(1 << 20)
 
-        func appendFrame(_ frame: Data, frameLength: Int) {
+        func appendFrame(_ frame: Data, frameLength: Int) throws {
             var header = adtsHeader(
                 frameLength: frameLength,
                 profile: params.profile,
@@ -506,7 +555,7 @@ enum ISOAudioDemuxer {
             buffer.append(header)
             framesWritten += 1
             if buffer.count >= (1 << 20) {
-                try? output.write(contentsOf: buffer)
+                try output.write(contentsOf: buffer)
                 buffer.removeAll(keepingCapacity: true)
             }
         }
@@ -525,7 +574,7 @@ enum ISOAudioDemuxer {
                     let relative = Int(offset - range.offset)
                     if relative >= 0, relative + length <= data.count {
                         let chunkData = data.subdata(in: relative..<(relative + length))
-                        appendChunkSamples(
+                        try appendChunkSamples(
                             chunkData,
                             chunkIndex: chunkIndex,
                             track: track,
@@ -555,7 +604,7 @@ enum ISOAudioDemuxer {
                 let relative = Int(offset - windowStart)
                 if relative >= 0, relative + length <= window.count {
                     let chunkData = window.subdata(in: relative..<(relative + length))
-                    appendChunkSamples(
+                    try appendChunkSamples(
                         chunkData,
                         chunkIndex: chunkIndex,
                         track: track,
@@ -602,8 +651,8 @@ enum ISOAudioDemuxer {
         chunkIndex: Int,
         track: ISOAudioTrack,
         sampleCursor: inout Int,
-        append: (Data, Int) -> Void
-    ) {
+        append: (Data, Int) throws -> Void
+    ) throws {
         let count = track.chunkSampleCounts[chunkIndex]
         var position = 0
         for _ in 0..<count {
@@ -613,7 +662,7 @@ enum ISOAudioDemuxer {
             let frame = chunkData.subdata(in: position..<(position + size))
             position += size
             sampleCursor += 1
-            append(frame, frame.count)
+            try append(frame, frame.count)
         }
     }
 

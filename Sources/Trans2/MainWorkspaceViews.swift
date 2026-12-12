@@ -321,10 +321,11 @@ struct SetupWorkspaceView: View {
     }
 
     private var taskOverview: some View {
-        VStack(alignment: .leading, spacing: TaskWorkspaceMetrics.sectionSpacing) {
+        let outputs = model.expectedOutputFiles
+        return VStack(alignment: .leading, spacing: TaskWorkspaceMetrics.sectionSpacing) {
             taskSummary
-            if !model.inputFiles.isEmpty, !expectedOutputNames.isEmpty {
-                expectedOutputsSection
+            if !outputs.isEmpty {
+                expectedOutputsSection(outputs)
             }
         }
     }
@@ -368,25 +369,26 @@ struct SetupWorkspaceView: View {
         }
     }
 
-    private var expectedOutputsSection: some View {
+    private func expectedOutputsSection(_ outputs: [URL]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             SectionHeader(title: L.tr("summary.outputs.title"))
 
             VStack(alignment: .leading, spacing: 7) {
-                ForEach(Array(expectedOutputNames.prefix(5)), id: \.self) { name in
+                ForEach(Array(outputs.prefix(5)), id: \.self) { output in
                     HStack(spacing: 8) {
                         Image(systemName: "doc.text")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text(name)
+                        Text(output.lastPathComponent)
+                            .help(output.path)
                             .font(.system(size: UITypographyScale.scaled(13), design: .monospaced))
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Spacer(minLength: 0)
                     }
                 }
-                if expectedOutputNames.count > 5 {
-                    Text(L.tr("summary.outputs.more", expectedOutputNames.count - 5))
+                if outputs.count > 5 {
+                    Text(L.tr("summary.outputs.more", outputs.count - 5))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -402,39 +404,6 @@ struct SetupWorkspaceView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
-    }
-
-    private var expectedOutputNames: [String] {
-        guard model.translationSettings.isEnabled || !model.inputMediaFiles.isEmpty else { return [] }
-        let suffix = model.translationSettings.resolvedSuffix(
-            for: model.translationSettings.targetLanguage
-        )
-        var names: [String] = []
-        let selectedFormats = OutputFormat.allCases.filter { model.outputFormats.contains($0) }
-
-        for url in model.inputMediaFiles {
-            let stem = url.deletingPathExtension().lastPathComponent
-            var formats = selectedFormats
-            if model.translationSettings.isEnabled, !formats.contains(.srt) {
-                formats.insert(.srt, at: 0)
-            }
-            for format in formats {
-                names.append("\(stem).\(format.rawValue)")
-            }
-            if model.translationSettings.isEnabled {
-                names.append("\(stem)\(suffix).srt")
-            }
-        }
-
-        if model.translationSettings.isEnabled {
-            for url in model.inputSubtitleFiles {
-                let stem = url.deletingPathExtension().lastPathComponent
-                names.append("\(stem)\(suffix).srt")
-            }
-        }
-
-        var seen = Set<String>()
-        return names.filter { seen.insert($0).inserted }
     }
 
     private var pipelineText: String {
@@ -1143,6 +1112,8 @@ struct RunResultView: View {
                 switch outcome {
                 case let .succeeded(inputFileCount, outputFiles):
                     successBody(inputFileCount: inputFileCount, outputFiles: outputFiles)
+                case let .partiallySucceeded(successCount, failureCount, outputFiles):
+                    successBody(inputFileCount: successCount, outputFiles: outputFiles, failureCount: failureCount)
                 case let .noSpeech(fileNames, outputFiles):
                     noSpeechBody(fileNames: fileNames, outputFiles: outputFiles)
                 case let .failed(summary):
@@ -1150,6 +1121,7 @@ struct RunResultView: View {
                 case .cancelled:
                     cancelledBody()
                 }
+                fileFailures
             }
             .padding(.top, TaskWorkspaceMetrics.contentTopPadding)
             .padding(.horizontal, TaskWorkspaceMetrics.contentHorizontalPadding)
@@ -1160,22 +1132,25 @@ struct RunResultView: View {
 
     // MARK: success
 
-    private func successBody(inputFileCount: Int, outputFiles: [URL]) -> some View {
+    private func successBody(inputFileCount: Int, outputFiles: [URL], failureCount: Int = 0) -> some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(semanticSuccessColor)
-                Text(L.tr("result.success_badge"))
+                Image(systemName: failureCount == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                Text(L.tr(failureCount == 0 ? "result.success_badge" : "result.partial.title"))
                     .fontWeight(.medium)
-                    .foregroundStyle(semanticSuccessColor)
             }
+            .foregroundStyle(failureCount == 0 ? semanticSuccessColor : Color(nsColor: .systemOrange))
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(model.lastRunTranslationWasEnabled
-                    ? L.tr("result.success.title.translate")
-                    : L.tr("result.success.title"))
-                    .font(.system(size: UITypographyScale.scaled(22), weight: .semibold))
-                Text(L.tr("result.success.detail", inputFileCount, outputFiles.count))
+                if failureCount == 0 {
+                    Text(model.lastRunTranslationWasEnabled
+                        ? L.tr("result.success.title.translate")
+                        : L.tr("result.success.title"))
+                        .font(.system(size: UITypographyScale.scaled(22), weight: .semibold))
+                }
+                Text(failureCount == 0
+                    ? L.tr("result.success.detail", inputFileCount, outputFiles.count)
+                    : L.tr("log.completed_summary", inputFileCount, failureCount))
                     .foregroundStyle(.secondary)
             }
 
@@ -1237,7 +1212,7 @@ struct RunResultView: View {
             Text(L.tr("result.no_speech.detail"))
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(fileNames, id: \.self) { name in
+                ForEach(Array(fileNames.enumerated()), id: \.offset) { _, name in
                     Label(name, systemImage: "waveform")
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -1245,6 +1220,26 @@ struct RunResultView: View {
                 }
             }
             if !outputFiles.isEmpty { outputPicker(outputFiles) }
+        }
+    }
+
+    @ViewBuilder private var fileFailures: some View {
+        let failures = model.runFileResults.compactMap { input, result in
+            result.failure.map { (input: input, reason: $0) }
+        }.sorted { $0.input.path < $1.input.path }
+        if !failures.isEmpty {
+            SectionHeader(title: L.tr("result.file_failures"))
+            ForEach(failures, id: \.input) { failure in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(failure.input.lastPathComponent)
+                        .fontWeight(.medium)
+                        .help(failure.input.path)
+                    Text(failure.reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
         }
     }
 

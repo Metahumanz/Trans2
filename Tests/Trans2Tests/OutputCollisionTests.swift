@@ -218,3 +218,22 @@ func outputRenamedLogKeyIsLocalizedInEveryBundle(language: String) throws {
     #expect(!value.isEmpty)
     #expect(value.contains("%@"))
 }
+
+@Test
+func publicationCannotReplaceAFileCreatedAfterPlanning() throws {
+    let directory = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let input = directory.appending(path: "clip.srt")
+    var translation = TranslationSettings()
+    translation.isEnabled = true
+    let plan = OutputPaths.plan(for: [input], outputDirectory: directory, formats: [], translation: translation)
+    let destination = try #require(plan[input]?.translationFile)
+    let staged = directory.appending(path: "staged.srt")
+    try "Original".write(to: destination, atomically: true, encoding: .utf8)
+    try "Generated".write(to: staged, atomically: true, encoding: .utf8)
+
+    #expect(throws: (any Error).self) {
+        try OutputPaths.publish(staged, to: destination)
+    }
+    #expect(try String(contentsOf: destination, encoding: .utf8) == "Original")
+}

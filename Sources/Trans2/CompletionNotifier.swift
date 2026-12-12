@@ -68,10 +68,19 @@ final class CompletionNotifier {
 
     /// Notifies that a batch finished. Cancelled batches stay silent; posting is
     /// best-effort and silently does nothing when notifications are unavailable.
-    func notifyBatchFinished(successCount: Int, failureCount: Int, wasCancelled: Bool = false) async {
+    func notifyBatchFinished(
+        successCount: Int, failureCount: Int, noSpeechCount: Int = 0, wasCancelled: Bool = false
+    ) async {
         guard !wasCancelled else { return }
         guard isEligibleForNotifications() else { return }
-        if failureCount == 0 {
+        if successCount > 0, failureCount > 0 {
+            await poster.post(
+                title: L.tr("result.partial.title"),
+                body: L.tr("log.completed_summary", successCount, failureCount)
+            )
+        } else if failureCount == 0, noSpeechCount > 0 {
+            await poster.post(title: L.tr("result.no_speech.title"), body: L.tr("result.no_speech.bar", noSpeechCount))
+        } else if failureCount == 0 {
             await poster.post(
                 title: L.tr("notification.title.success"),
                 body: L.tr("notification.body.success", successCount)
