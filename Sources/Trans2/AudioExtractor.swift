@@ -89,10 +89,11 @@ struct AudioExtractor {
         // A decoder can return the rest of the final AAC packet past an edit.
         // Bound the output by the container timeline as well as its sample PTS.
         let trackRange = try? await track.load(.timeRange)
-        let sourceLimit = timeline?.sourceEnd ?? [trackRange?.end, duration]
+        let containerEnd = [trackRange?.end, duration]
             .compactMap { $0.flatMap(Self.frame(at:)) }
             .filter { $0 > 0 }
-            .min() ?? Self.maxFrames
+            .min()
+        let sourceLimit: Int64 = timeline?.sourceEnd ?? (containerEnd ?? Self.maxFrames)
 
         let reader = try AVAssetReader(asset: asset)
         let settings: [String: Any] = [
