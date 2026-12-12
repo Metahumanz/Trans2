@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import Trans2
@@ -121,6 +122,64 @@ struct ISOAudioDemuxerTests {
         #expect(selective.frames == track.totalSamples)
         #expect(try Data(contentsOf: selectiveFile) == Data(contentsOf: sequentialFile))
         #expect(selective.bytesRead <= track.totalAudioBytes + 4096)
+    }
+
+    @Test(arguments: [false, true])
+    func delayedClipKeepsMovieTimeWhenExtracted(hasSecondSegment: Bool) async throws {
+        let (directory, m4a) = try makeAudioOnlyM4A(seconds: 4)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = AVURLAsset(url: m4a)
+        let sourceTracks = try await source.loadTracks(withMediaType: .audio)
+        let sourceTrack = try #require(sourceTracks.first)
+        let composition = AVMutableComposition()
+        let audio = try #require(composition.addMutableTrack(
+            withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid
+        ))
+        let clip = CMTimeRange(start: CMTime(value: 1, timescale: 2), duration: CMTime(seconds: 1, preferredTimescale: 600))
+        try audio.insertTimeRange(clip, of: sourceTrack, at: CMTime(seconds: 2, preferredTimescale: 600))
+        if hasSecondSegment {
+            try audio.insertTimeRange(clip, of: sourceTrack, at: CMTime(seconds: 4, preferredTimescale: 600))
+        }
+
+        let movie = directory.appending(path: hasSecondSegment ? "delayed.mov" : "delayed.mp4")
+        let exporter = try #require(AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough))
+        exporter.outputURL = movie
+        exporter.outputFileType = hasSecondSegment ? .mov : .mp4
+        await exporter.export()
+        #expect(exporter.status == .completed)
+        if let error = exporter.error { throw error }
+
+        let direct = directory.appending(path: "direct.wav")
+        try await AudioExtractor().extract(input: movie, output: direct)
+        let automatic = directory.appending(path: "automatic.wav")
+        let command = try await TranscriptionService().prepareAudio(input: movie, wavURL: automatic)
+        let exportedAsset = AVURLAsset(url: movie)
+        let exportedDuration = CMTimeGetSeconds(try await exportedAsset.load(.duration))
+        if hasSecondSegment {
+            #expect(command.hasPrefix("AVFoundation"))
+        } else {
+            #expect(command.hasPrefix("ISO demux"))
+        }
+
+        for output in [direct, automatic] {
+            let wav = try Data(contentsOf: output)
+            let expectedBytes = 44 + Int((exportedDuration * 32_000).rounded())
+            #expect(abs(wav.count - expectedBytes) < 320, "\(output.lastPathComponent): \(wav.count) bytes, movie \(exportedDuration) s")
+            func amplitude(at second: Double) -> Int {
+                let start = 44 + Int(second * 16_000) * 2
+                guard start + 320 <= wav.count else { return 0 }
+                return stride(from: start, to: start + 320, by: 2).map { offset in
+                    let bits = UInt16(wav[offset]) | UInt16(wav[offset + 1]) << 8
+                    return abs(Int(Int16(bitPattern: bits)))
+                }.max() ?? 0
+            }
+            #expect(amplitude(at: 1.90) < 50)
+            #expect(amplitude(at: 2.10) > 1_000)
+            if hasSecondSegment {
+                #expect(amplitude(at: 3.50) < 50)
+                #expect(amplitude(at: 4.10) > 1_000)
+            }
+        }
     }
 
     @Test

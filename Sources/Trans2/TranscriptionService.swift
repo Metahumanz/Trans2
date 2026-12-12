@@ -153,14 +153,13 @@ struct TranscriptionService {
         return prefixes
     }
 
-    /// AVFoundation streams the interleaved file sequentially and reports
-    /// progress; afconvert stays as a fallback for containers it rejects.
-    private func prepareAudio(
+    /// AVFoundation handles container edits that cannot be represented by one AAC segment.
+    func prepareAudio(
         input: URL,
         wavURL: URL,
-        runLog: TranscriptionRunLog?,
-        onProgress: @escaping @Sendable (Double) async -> Void,
-        onLog: @escaping @Sendable (String) async -> Void
+        runLog: TranscriptionRunLog? = nil,
+        onProgress: @escaping @Sendable (Double) async -> Void = { _ in },
+        onLog: @escaping @Sendable (String) async -> Void = { _ in }
     ) async throws -> String {
         let isNetworkVolume = (try? input.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == false
         if isNetworkVolume {
@@ -193,6 +192,11 @@ struct TranscriptionService {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            // This fallback strips ISO container edits. Use it only with
+            // standalone formats that do not carry a movie timeline.
+            let standaloneExtensions: Set<String> = ["wav", "mp3", "aac", "flac", "aiff", "aif"]
+            guard standaloneExtensions.contains(input.pathExtension.lowercased()) else { throw error }
+            if case AudioExtractionError.recordingTooLong = error { throw error }
             await onLog(L.tr("transcription.av_fallback", error.localizedDescription))
         }
 
@@ -229,6 +233,7 @@ struct TranscriptionService {
     ) async throws -> String? {
         let isoExtensions: Set<String> = ["mp4", "m4v", "mov", "m4a"]
         guard isoExtensions.contains(input.pathExtension.lowercased()) else { return nil }
+        guard let timeline = try await AudioExtractor.singleSegmentTimeline(for: input) else { return nil }
 
         let track: ISOAudioTrack
         do {
@@ -238,12 +243,17 @@ struct TranscriptionService {
             await onLog(L.tr("transcription.demux_unsupported", codec))
             return nil
         }
+        guard track.hasConstantPacketTiming else { return nil }
 
         let fileSize = Int64((try? FileManager.default.attributesOfItem(atPath: input.path)[.size] as? Int) ?? 0)
         let plan = ISOAudioDemuxer.plan(for: track, fileSize: fileSize)
         let aacURL = FileManager.default.temporaryDirectory
             .appending(path: "trans2-audio-\(UUID().uuidString).aac")
-        defer { try? FileManager.default.removeItem(at: aacURL) }
+        let decodedURL = aacURL.deletingPathExtension().appendingPathExtension("wav")
+        defer {
+            try? FileManager.default.removeItem(at: aacURL)
+            try? FileManager.default.removeItem(at: decodedURL)
+        }
 
         await onLog(L.tr(
             "transcription.demux_plan",
@@ -258,8 +268,11 @@ struct TranscriptionService {
             from: input,
             to: aacURL,
             plan: plan,
-            onProgress: onProgress
+            onProgress: { fraction in await onProgress(fraction * 0.9) }
         )
+        guard result.frames == track.totalSamples else {
+            throw ISOAudioError.decodeFailed(L.tr("audio.error.incomplete"))
+        }
         await onLog(L.tr(
             "transcription.demux_extracted",
             result.plan,
@@ -268,9 +281,9 @@ struct TranscriptionService {
             Date().timeIntervalSince(startedAt)
         ))
 
-        let decode = try await TranscriptionRunLog.run(
+        _ = try await TranscriptionRunLog.run(
             executable: audioPreprocessorPath,
-            arguments: ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aacURL.path, wavURL.path],
+            arguments: ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aacURL.path, decodedURL.path],
             log: runLog,
             onOutput: { stream, line in
                 guard let filtered = CommandLogFilter.filteredLine(
@@ -281,9 +294,8 @@ struct TranscriptionService {
                 await onLog("[afconvert \(stream.label)] \(filtered)")
             }
         )
-        let outputSize = (try? FileManager.default.attributesOfItem(atPath: wavURL.path)[.size]) as? Int ?? 0
-        guard decode.exitCode == 0, outputSize > 0 else {
-            throw ISOAudioError.decodeFailed("afconvert exit \(decode.exitCode)")
+        try await AudioExtractor().extract(input: decodedURL, output: wavURL, timeline: timeline) { fraction in
+            await onProgress(0.9 + 0.1 * fraction)
         }
         return "ISO demux (\(result.plan)) \(input.path) -> \(wavURL.path)"
     }
