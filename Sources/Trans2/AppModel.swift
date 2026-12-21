@@ -75,11 +75,31 @@ final class AppModel: ObservableObject {
             if let data = try? JSONEncoder().encode(translationSettings) {
                 defaults.set(data, forKey: Keys.translationSettings)
             }
-            // Translated subtitles are always SRT, so keep the visible format
-            // selection in sync with what the run will actually write.
-            if translationSettings.isEnabled, !outputFormats.contains(.srt) {
+            let wasEnabled = oldValue.isEnabled
+            let isEnabled = translationSettings.isEnabled
+            if !wasEnabled, isEnabled {
+                // Remember whether SRT was auto-added so turning translation
+                // off can restore the user's previous format selection.
+                if outputFormats.contains(.srt) {
+                    srtAutoAddedForTranslation = false
+                } else {
+                    outputFormats.insert(.srt)
+                    srtAutoAddedForTranslation = true
+                }
+            } else if wasEnabled, !isEnabled {
+                if srtAutoAddedForTranslation {
+                    if outputFormats.count > 1 {
+                        outputFormats.remove(.srt)
+                    }
+                    srtAutoAddedForTranslation = false
+                }
+            } else if isEnabled, !outputFormats.contains(.srt) {
+                // Defensive path for restored settings that predate the
+                // selection snapshot.
                 outputFormats.insert(.srt)
+                srtAutoAddedForTranslation = true
             }
+            defaults.set(srtAutoAddedForTranslation, forKey: Keys.srtAutoAddedForTranslation)
         }
     }
     @Published var autoCheckUpdates: Bool {
@@ -121,6 +141,7 @@ final class AppModel: ObservableObject {
     @Published var isDownloadingRuntime = false
     @Published private(set) var isScanningMedia = false
     @Published private(set) var mediaAdditionFeedback = ""
+    @Published private(set) var mediaAdditionFeedbackIsWarning = false
     @Published private(set) var vadCLICapability: WhisperCLICapability = .unchecked
     @Published private(set) var isDownloadingVADModel = false
     @Published var isRuntimeDownloadPromptPresented = false
@@ -160,6 +181,7 @@ final class AppModel: ObservableObject {
     private var mediaScanTask: Task<Void, Never>?
     private var mediaFeedbackClearTask: Task<Void, Never>?
     var mediaFeedbackDisplayDuration: Duration = .seconds(3)
+    private var srtAutoAddedForTranslation = false
     private lazy var historyStore = TranscriptionHistoryStore()
     private let completionNotifier: CompletionNotifier
     private let mediaURLExpander: @Sendable ([URL]) async -> [URL]
@@ -216,8 +238,17 @@ final class AppModel: ObservableObject {
         if selectedFormats.isEmpty {
             selectedFormats = [.txt, .srt]
         }
+        let storedSrtAutoAdded = defaults.bool(forKey: Keys.srtAutoAddedForTranslation)
+        let initialSrtAutoAddedForTranslation: Bool
         if initialTranslationSettings.isEnabled {
-            selectedFormats.insert(.srt)
+            if selectedFormats.contains(.srt) {
+                initialSrtAutoAddedForTranslation = storedSrtAutoAdded
+            } else {
+                selectedFormats.insert(.srt)
+                initialSrtAutoAddedForTranslation = true
+            }
+        } else {
+            initialSrtAutoAddedForTranslation = false
         }
         let storedSourceLanguage = defaults.string(forKey: Keys.sourceLanguage) ?? WhisperLanguage.autoCode
         let storedVADSettings = defaults.data(forKey: Keys.vadSettings)
@@ -267,6 +298,8 @@ final class AppModel: ObservableObject {
             L.tr("log.audio_preprocessor_switched"),
             L.tr("log.coreml_auto"),
         ]
+        srtAutoAddedForTranslation = initialSrtAutoAddedForTranslation
+        defaults.set(srtAutoAddedForTranslation, forKey: Keys.srtAutoAddedForTranslation)
 
         // Resolution stays a runtime overlay: UserDefaults only ever holds what
         // the user explicitly picked, so a launch-time guess is never silently
@@ -337,6 +370,9 @@ final class AppModel: ObservableObject {
             return L.tr("privacy.all_local")
         case .api:
             if let provider = activeProvider {
+                if !inputFiles.isEmpty, taskPlan.mediaInputCount == 0 {
+                    return L.tr("privacy.online_subtitles_summary", provider.name)
+                }
                 return L.tr("privacy.online_api", provider.name)
             }
             return L.tr("privacy.online_unconfigured")
@@ -908,6 +944,7 @@ final class AppModel: ObservableObject {
         mediaFeedbackClearTask?.cancel()
         mediaFeedbackClearTask = nil
         isScanningMedia = true
+        mediaAdditionFeedbackIsWarning = false
         mediaAdditionFeedback = L.tr("media.scanning")
         statusText = L.tr("media.scanning")
         mediaScanTask = Task { [weak self] in
@@ -928,18 +965,23 @@ final class AppModel: ObservableObject {
         }
         let expanded = await mediaURLExpander(urls)
         guard !expanded.isEmpty else {
+            mediaAdditionFeedbackIsWarning = true
             mediaAdditionFeedback = L.tr("media.no_supported_files")
+            scheduleMediaFeedbackClear()
             return
         }
         let additions = PanelHelper.mediaFileAdditions(from: expanded, existing: inputFiles)
         guard !additions.isEmpty else {
+            mediaAdditionFeedbackIsWarning = true
             mediaAdditionFeedback = L.tr("media.no_new_files")
+            scheduleMediaFeedbackClear()
             return
         }
         inputFiles.append(contentsOf: additions)
         if outputDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             outputDirectoryPath = ""
         }
+        mediaAdditionFeedbackIsWarning = false
         mediaAdditionFeedback = L.tr("media.added_count", additions.count)
         scheduleMediaFeedbackClear()
     }
@@ -955,6 +997,7 @@ final class AppModel: ObservableObject {
             guard !Task.isCancelled, let self,
                   self.mediaAdditionFeedback == feedback else { return }
             self.mediaAdditionFeedback = ""
+            self.mediaAdditionFeedbackIsWarning = false
             self.mediaFeedbackClearTask = nil
         }
     }
@@ -964,6 +1007,7 @@ final class AppModel: ObservableObject {
         mediaFeedbackClearTask?.cancel()
         mediaFeedbackClearTask = nil
         mediaAdditionFeedback = ""
+        mediaAdditionFeedbackIsWarning = false
         inputFiles.removeAll()
     }
 
@@ -2376,6 +2420,7 @@ private enum Keys {
     static let huggingFaceDownloadSource = "huggingFaceDownloadSource"
     static let customHuggingFaceEndpoint = "customHuggingFaceEndpoint"
     static let translationSettings = "translationSettings"
+    static let srtAutoAddedForTranslation = "srtAutoAddedForTranslation"
     static let autoCheckUpdates = "autoCheckUpdates"
     static let selectedTranscriptionModelID = "selectedTranscriptionModelID"
     static let manualTranscriptionModelPaths = "manualTranscriptionModelPaths"

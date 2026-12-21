@@ -65,6 +65,11 @@ struct TaskReadinessModelTests {
         #expect(saved != nil)
         #expect(model.activeProviderHasKey)
         #expect(model.startDisabledReason != .missingTranslationKey)
+
+        model.inputFiles = [URL(fileURLWithPath: "/tmp/notes.srt")]
+        #expect(model.privacyBadgeText == L.tr("privacy.badge.online_subtitles"))
+        #expect(model.privacyBadgeSystemImage == "globe")
+        #expect(model.privacySummary == L.tr("privacy.online_subtitles_summary", provider.name))
     }
 
     @Test
@@ -125,6 +130,113 @@ struct TaskReadinessModelTests {
         #expect(!model.mediaAdditionFeedback.isEmpty)
 
         try await Task.sleep(for: .milliseconds(250))
+        #expect(model.mediaAdditionFeedback.isEmpty)
+    }
+
+    @Test
+    func disablingTranslationRestoresAutoAddedSRTSelection() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "trans2-srt-restore-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let support = root.appending(path: "support", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "trans2-srt-restore-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(false, forKey: "autoCheckUpdates")
+        defaults.set(["txt"], forKey: "outputFormats")
+        defaults.set(try JSONEncoder().encode(TranslationSettings()), forKey: "translationSettings")
+
+        let model = AppModel(
+            completionNotifier: CompletionNotifier(isEligibleForNotifications: { false }),
+            defaults: defaults,
+            providerStore: ProviderStore(secrets: MemorySecretStore()),
+            supportDirectory: support,
+            mediaURLExpander: { $0 }
+        )
+        #expect(model.outputFormats == [.txt])
+
+        model.translationSettings.isEnabled = true
+        #expect(model.outputFormats.contains(.srt))
+        model.translationSettings.isEnabled = false
+        #expect(model.outputFormats == [.txt])
+
+        // SRT the user explicitly selected before translation stays selected.
+        model.outputFormats = [.txt, .srt]
+        model.translationSettings.isEnabled = true
+        model.translationSettings.isEnabled = false
+        #expect(model.outputFormats.contains(.srt))
+    }
+
+    @Test
+    func autoAddedSRTStateSurvivesRelaunch() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "trans2-srt-relaunch-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let support = root.appending(path: "support", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "trans2-srt-relaunch-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(false, forKey: "autoCheckUpdates")
+        defaults.set(["txt"], forKey: "outputFormats")
+        defaults.set(try JSONEncoder().encode(TranslationSettings()), forKey: "translationSettings")
+
+        let first = AppModel(
+            completionNotifier: CompletionNotifier(isEligibleForNotifications: { false }),
+            defaults: defaults,
+            providerStore: ProviderStore(secrets: MemorySecretStore()),
+            supportDirectory: support,
+            mediaURLExpander: { $0 }
+        )
+        first.translationSettings.isEnabled = true
+        #expect(first.outputFormats.contains(.srt))
+
+        let second = AppModel(
+            completionNotifier: CompletionNotifier(isEligibleForNotifications: { false }),
+            defaults: defaults,
+            providerStore: ProviderStore(secrets: MemorySecretStore()),
+            supportDirectory: support,
+            mediaURLExpander: { $0 }
+        )
+        #expect(second.translationSettings.isEnabled)
+        #expect(second.outputFormats.contains(.srt))
+
+        second.translationSettings.isEnabled = false
+        #expect(second.outputFormats == [.txt])
+    }
+
+    @Test
+    func unsupportedAdditionWarningClearsAfterItsDisplayDuration() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "trans2-warning-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let support = root.appending(path: "support", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "trans2-warning-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(false, forKey: "autoCheckUpdates")
+        defaults.set(try JSONEncoder().encode(TranslationSettings()), forKey: "translationSettings")
+
+        let model = AppModel(
+            completionNotifier: CompletionNotifier(isEligibleForNotifications: { false }),
+            defaults: defaults,
+            providerStore: ProviderStore(secrets: MemorySecretStore()),
+            supportDirectory: support,
+            mediaURLExpander: { _ in [] }
+        )
+        model.mediaFeedbackDisplayDuration = .milliseconds(50)
+        model.addMediaURLs([URL(fileURLWithPath: "/tmp/unsupported.txt")])
+        await model.waitForMediaScan()
+        #expect(model.mediaAdditionFeedbackIsWarning)
+        #expect(!model.mediaAdditionFeedback.isEmpty)
+
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(!model.mediaAdditionFeedbackIsWarning)
         #expect(model.mediaAdditionFeedback.isEmpty)
     }
 }

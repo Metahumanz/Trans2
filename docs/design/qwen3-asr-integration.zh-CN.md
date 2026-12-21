@@ -88,7 +88,7 @@ App 启动时和点击「扫描本地」时，扫描以下位置的 `.gguf` 文�
 - 7.6 秒中文测试：App 内跑通，生成 `interview.srt` / `interview.txt`，转写正确。
 - 53.4 秒中文多句测试：App 内跑通，VAD 分成 **6 条 SRT cue**，时间轴连续且文本正确；结果页可正常预览。
 - VAD 参数接入后的真实回归：4.6 秒中文语音经 Qwen3-ASR 1.7B 生成 1 条 SRT（`00:00:00,000 --> 00:00:04,569`），结果页正常。
-- 单元测试：`swift test --disable-sandbox` 通过 **289 个测试**；新增 cue 合并、VAD 参数映射、VAD 默认值恢复、SRT/VTT/JSON 写出、默认选择策略和任务计划测试。
+- 单元测试：`swift test --disable-sandbox` 通过 **292 个测试**；新增 cue 合并、VAD 参数映射、VAD 默认值恢复、SRT/VTT/JSON 写出、默认选择策略、任务计划与 SRT 选择恢复测试。
 
 实际截图：[紧凑模型选择器](implementation/qwen-model-selector.png)、[固定显示高级区](implementation/advanced-fixed.png)、[Qwen SRT 结果](implementation/qwen-srt-result.png)。
 
