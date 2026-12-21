@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import TransCore
+import UniformTypeIdentifiers
 
 @MainActor
 final class AppModel: ObservableObject {
@@ -39,6 +40,16 @@ final class AppModel: ObservableObject {
     @Published var usesTextContext: Bool {
         didSet { store(usesTextContext, forKey: Keys.usesTextContext) }
     }
+    @Published var advancedOptionsDisplayMode: AdvancedOptionsDisplayMode {
+        didSet { store(advancedOptionsDisplayMode.rawValue, forKey: Keys.advancedOptionsDisplayMode) }
+    }
+    @Published private(set) var availableTranscriptionModels: [TranscriptionModelOption] = []
+    @Published private(set) var selectedTranscriptionModelID = ""
+    @Published private(set) var transcriptionModelScanMessage = ""
+    @Published private(set) var isDownloadingQwenModel = false
+    @Published private(set) var qwenModelDownloadedBytes: Int64 = 0
+    @Published private(set) var qwenModelDownloadTotalBytes: Int64?
+    @Published private(set) var qwenModelDownloadStatus = ""
     @Published var vadSettings: VADSettings {
         didSet {
             if let data = try? JSONEncoder().encode(vadSettings) {
@@ -135,6 +146,7 @@ final class AppModel: ObservableObject {
     private var transcriptionTask: Task<Void, Never>?
     private var runtimeDownloadTask: Task<Void, Never>?
     private var vadDownloadTask: Task<Void, Never>?
+    private var qwenModelDownloadTask: Task<Void, Never>?
     private var vadCLICheckTask: Task<Void, Never>?
     private var previewLoadGeneration = 0
     private var mediaScanTask: Task<Void, Never>?
@@ -223,6 +235,9 @@ final class AppModel: ObservableObject {
         sourceLanguage = initialSourceLanguage
         translatesToEnglish = defaults.bool(forKey: Keys.translatesToEnglish)
         usesTextContext = defaults.bool(forKey: Keys.usesTextContext)
+        advancedOptionsDisplayMode = AdvancedOptionsDisplayMode(
+            rawValue: defaults.string(forKey: Keys.advancedOptionsDisplayMode) ?? ""
+        ) ?? .autoCollapse
         vadSettings = storedVADSettings
         translationSettings = storedTranslationSettings
             .flatMap { try? JSONDecoder().decode(TranslationSettings.self, from: $0) } ?? TranslationSettings()
@@ -245,6 +260,7 @@ final class AppModel: ObservableObject {
         loadHistoryFromStore()
         refreshVADCLICapability()
         loadProviderState()
+        refreshTranscriptionModels()
 
         // First launch: only switch translation on when we actually have a
         // provider (typically imported from AITrans). Without one, a fresh
@@ -293,6 +309,9 @@ final class AppModel: ObservableObject {
         // A subtitle-only queue never invokes whisper, so a missing model or
         // CLI must not block it (or paint a scary setup screen).
         if !inputFiles.isEmpty && inputMediaFiles.isEmpty { return [] }
+        if selectedTranscriptionEngine == .qwen3ASR {
+            return selectedQwenModelIsAvailable ? [] : [.model]
+        }
         return missingRuntimeComponents.subtracting([.coreMLEncoder])
     }
 
@@ -304,6 +323,32 @@ final class AppModel: ObservableObject {
         !resolvedModelPath.isEmpty
     }
 
+    var selectedTranscriptionModel: TranscriptionModelOption? {
+        availableTranscriptionModels.first { $0.id == selectedTranscriptionModelID }
+            ?? availableTranscriptionModels.first
+    }
+
+    var selectedTranscriptionEngine: TranscriptionEngine {
+        selectedTranscriptionModel?.engine ?? .whisper
+    }
+
+    var qwenModelDownloadProgress: Double? {
+        guard let total = qwenModelDownloadTotalBytes, total > 0 else { return nil }
+        return min(max(Double(qwenModelDownloadedBytes) / Double(total), 0), 1)
+    }
+
+    private var selectedQwenModel: TranscriptionModelOption? {
+        guard let selected = selectedTranscriptionModel, selected.engine == .qwen3ASR else {
+            return nil
+        }
+        return selected
+    }
+
+    private var selectedQwenModelIsAvailable: Bool {
+        guard let selected = selectedQwenModel else { return false }
+        return FileManager.default.fileExists(atPath: selected.path)
+    }
+
     var mainContentState: MainContentState {
         TaskPresentation.mainContent(
             isRunning: isRunning,
@@ -313,22 +358,25 @@ final class AppModel: ObservableObject {
             lastOutcome: lastOutcome,
             inputCount: inputFiles.count,
             blockingRuntimeComponents: blockingRuntimeComponents,
-            vadModelMissing: vadSettings.isEnabled && resolvedVADModelPath.isEmpty,
+            vadModelMissing: (vadSettings.isEnabled || selectedTranscriptionEngine == .qwen3ASR)
+                && resolvedVADModelPath.isEmpty,
             vadModelPath: VADModelResolver.downloadedModelURL.path
         )
     }
 
     var startDisabledReason: StartDisabledReason? {
-        TaskPresentation.startDisabledReason(
+        let usesQwen = selectedTranscriptionEngine == .qwen3ASR
+        let needsVAD = usesQwen || vadSettings.isEnabled
+        return TaskPresentation.startDisabledReason(
             isRunning: isRunning,
-            isDownloadingRuntime: isDownloadingRuntime || isDownloadingVADModel,
+            isDownloadingRuntime: isDownloadingRuntime || isDownloadingVADModel || isDownloadingQwenModel,
             inputCount: inputFiles.count,
-            hasWhisperCLI: hasResolvableWhisperCLI,
-            hasModel: hasResolvableModel,
+            hasWhisperCLI: usesQwen ? true : hasResolvableWhisperCLI,
+            hasModel: usesQwen ? selectedQwenModelIsAvailable : hasResolvableModel,
             outputFormatCount: outputFormats.count,
-            vadEnabled: vadSettings.isEnabled,
-            hasVADModel: !resolvedVADModelPath.isEmpty,
-            vadCLICapability: vadCLICapability,
+            vadEnabled: needsVAD,
+            hasVADModel: !needsVAD || !resolvedVADModelPath.isEmpty,
+            vadCLICapability: usesQwen ? .supported : vadCLICapability,
             translationEnabled: translationSettings.isEnabled,
             hasTranslationProvider: translationSettings.backend == .ollama || activeProvider != nil,
             translationModelReady: translationModelName.isEmpty == false,
@@ -846,6 +894,147 @@ final class AppModel: ObservableObject {
         PathResolver.invalidateCaches()
     }
 
+    // MARK: - Transcription model discovery
+
+    /// Re-scan local Qwen3-ASR GGUF files and rebuild the selector. An explicit
+    /// saved choice wins; otherwise prefer 1.7B, then the existing Whisper
+    /// model, and only then the smaller 0.6B model.
+    func refreshTranscriptionModels(showMessage: Bool = false) {
+        let options = TranscriptionModelScanner.scan(
+            whisperModelPath: resolvedModelPath,
+            manualPaths: manualTranscriptionModelPaths
+        )
+        availableTranscriptionModels = options
+
+        let stored = defaults.string(forKey: Keys.selectedTranscriptionModelID) ?? ""
+        if options.contains(where: { $0.id == stored }) {
+            selectedTranscriptionModelID = stored
+        } else if let preferred = TranscriptionModelScanner.preferredModelID(in: options) {
+            selectedTranscriptionModelID = preferred
+            defaults.set(preferred, forKey: Keys.selectedTranscriptionModelID)
+        } else {
+            selectedTranscriptionModelID = ""
+            defaults.removeObject(forKey: Keys.selectedTranscriptionModelID)
+        }
+
+        if showMessage {
+            let qwenCount = options.filter { $0.engine == .qwen3ASR }.count
+            transcriptionModelScanMessage = qwenCount > 0
+                ? L.tr("model.scan.found", qwenCount)
+                : L.tr("model.scan.none")
+        }
+    }
+
+    func scanLocalTranscriptionModels() {
+        refreshTranscriptionModels(showMessage: true)
+    }
+
+    func selectTranscriptionModel(id: String) {
+        guard availableTranscriptionModels.contains(where: { $0.id == id }) else { return }
+        selectedTranscriptionModelID = id
+        defaults.set(id, forKey: Keys.selectedTranscriptionModelID)
+    }
+
+    /// Add a manually typed Qwen GGUF path, persist it, and select it. Returns
+    /// a localized error for the inline field, or nil after success.
+    @discardableResult
+    func addManualTranscriptionModel(path: String) -> String? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return L.tr("model.error.empty_path") }
+        let url = URL(fileURLWithPath: PathResolver.expandingTilde(trimmed)).standardizedFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return L.tr("model.error.missing_file", url.path)
+        }
+        guard let option = TranscriptionModelScanner.inspectQwenModel(path: url.path) else {
+            return L.tr("model.error.not_qwen", url.lastPathComponent)
+        }
+
+        var paths = manualTranscriptionModelPaths
+        if !paths.contains(url.path) {
+            paths.append(url.path)
+            manualTranscriptionModelPaths = paths
+        }
+        refreshTranscriptionModels()
+        selectTranscriptionModel(id: option.id)
+        transcriptionModelScanMessage = L.tr("model.manual.added", option.name)
+        return nil
+    }
+
+    func chooseQwenModelFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "gguf")].compactMap { $0 }
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.nameFieldStringValue = "Qwen3-ASR-1.7B-Q5_K_M.gguf"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if let error = addManualTranscriptionModel(path: url.path) {
+            transcriptionModelScanMessage = error
+        }
+    }
+
+    func downloadQwenModel(_ option: QwenModelDownloadOption) {
+        guard !isDownloadingQwenModel else { return }
+        guard let baseURL = resolvedHuggingFaceBaseURL else {
+            transcriptionModelScanMessage = L.tr("hf.endpoint.invalid")
+            return
+        }
+        isDownloadingQwenModel = true
+        qwenModelDownloadedBytes = 0
+        qwenModelDownloadTotalBytes = option.expectedBytes
+        qwenModelDownloadStatus = L.tr("status.qwen_downloading", option.name)
+        statusText = qwenModelDownloadStatus
+        qwenModelDownloadTask = Task { [weak self] in
+            await self?.installQwenModel(option, baseURL: baseURL)
+        }
+    }
+
+    func cancelQwenModelDownload() {
+        guard isDownloadingQwenModel else { return }
+        qwenModelDownloadTask?.cancel()
+    }
+
+    private func installQwenModel(_ option: QwenModelDownloadOption, baseURL: URL) async {
+        do {
+            let path = try await RuntimeInstaller.installQwenModel(option, baseURL: baseURL) { [weak self] event in
+                await MainActor.run {
+                    guard let self else { return }
+                    switch event {
+                    case .status(let status):
+                        self.qwenModelDownloadStatus = status
+                        self.statusText = status
+                    case .log(let line):
+                        self.appendLog(line)
+                    case .progress(let bytes, let total):
+                        self.qwenModelDownloadedBytes = bytes
+                        if let total { self.qwenModelDownloadTotalBytes = total }
+                    }
+                }
+            }
+            PathResolver.invalidateCaches()
+            refreshTranscriptionModels()
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            selectTranscriptionModel(id: "qwen:\(url.path)")
+            transcriptionModelScanMessage = L.tr("model.download.complete", option.name)
+            statusText = L.tr("status.runtime_ready")
+        } catch is CancellationError {
+            qwenModelDownloadStatus = L.tr("status.download_cancelled")
+            statusText = qwenModelDownloadStatus
+        } catch {
+            appendLog(error.localizedDescription)
+            qwenModelDownloadStatus = L.tr("status.runtime_download_failed")
+            statusText = qwenModelDownloadStatus
+            transcriptionModelScanMessage = error.localizedDescription
+        }
+        isDownloadingQwenModel = false
+        qwenModelDownloadTask = nil
+    }
+
+    private var manualTranscriptionModelPaths: [String] {
+        get { defaults.stringArray(forKey: Keys.manualTranscriptionModelPaths) ?? [] }
+        set { defaults.set(newValue, forKey: Keys.manualTranscriptionModelPaths) }
+    }
+
     func chooseVADModel() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = []
@@ -1015,8 +1204,11 @@ final class AppModel: ObservableObject {
         }
 
         let hasMediaInputs = !inputMediaFiles.isEmpty
-        let resolvedWhisperCLIPath = hasMediaInputs ? self.resolvedWhisperCLIPath : ""
-        let resolvedModelPath = hasMediaInputs ? self.resolvedModelPath : ""
+        let selectedModel = selectedTranscriptionModel
+        let usesQwen = selectedModel?.engine == .qwen3ASR
+        let resolvedWhisperCLIPath = hasMediaInputs && !usesQwen ? self.resolvedWhisperCLIPath : ""
+        let resolvedModelPath = hasMediaInputs && !usesQwen ? self.resolvedModelPath : ""
+        let qwenModelPath = hasMediaInputs && usesQwen ? (selectedModel?.path ?? "") : ""
 
         // Translation consumes SRT; force the format for this run without
         // rewriting the user's export selection.
@@ -1035,9 +1227,11 @@ final class AppModel: ObservableObject {
             sourceLanguage: sourceLanguage,
             translatesToEnglish: translatesToEnglish,
             usesTextContext: usesTextContext,
+            transcriptionEngine: usesQwen ? .qwen3ASR : .whisper,
+            qwenModelPath: qwenModelPath,
             vadSettings: {
                 var settings = vadSettings
-                if settings.isEnabled { settings.modelPath = resolvedVADModelPath }
+                if settings.isEnabled || usesQwen { settings.modelPath = resolvedVADModelPath }
                 return settings
             }(),
             translation: translationSettings,
@@ -1146,21 +1340,26 @@ final class AppModel: ObservableObject {
         let mediaInputs = snapshot.inputFiles.filter { $0.pathExtension.lowercased() != "srt" }
         let subtitleInputs = snapshot.inputFiles.filter { $0.pathExtension.lowercased() == "srt" }
         let hasMedia = !mediaInputs.isEmpty
+        let usesQwen = snapshot.transcriptionEngine == .qwen3ASR
         let modelPlan: RuntimeModelPlan?
         var wasCancelled = false
 
         if hasMedia {
             do {
-                if snapshot.vadSettings.isEnabled {
+                if snapshot.vadSettings.isEnabled || usesQwen {
                     let vadURL = URL(fileURLWithPath: PathResolver.expandingTilde(snapshot.vadSettings.modelPath))
                     guard VADModelResolver.isValidModel(at: vadURL) else {
                         throw VADModelResolutionError.missing(vadURL.path)
                     }
                 }
-                modelPlan = try RuntimeModelResolver.prepare(
-                    modelPath: snapshot.modelPath,
-                    requestedMode: snapshot.accelerationMode
-                )
+                if usesQwen {
+                    modelPlan = nil
+                } else {
+                    modelPlan = try RuntimeModelResolver.prepare(
+                        modelPath: snapshot.modelPath,
+                        requestedMode: snapshot.accelerationMode
+                    )
+                }
             } catch {
                 for input in mediaInputs {
                     recordFailure(error.localizedDescription, for: input)
@@ -1171,6 +1370,7 @@ final class AppModel: ObservableObject {
             modelPlan = nil
         }
         let awaitsCoreMLConfirmation = hasMedia
+            && !usesQwen
             && snapshot.accelerationMode == .gpuAndANE
             && (modelPlan?.coreMLAvailable ?? false)
         runCoreMLStatus = awaitsCoreMLConfirmation ? .loading : .notRequested
@@ -1201,6 +1401,11 @@ final class AppModel: ObservableObject {
             for note in modelPlan.notes {
                 appendLog(note)
             }
+        } else if usesQwen {
+            appendLog(L.tr("log.qwen_model_path", snapshot.qwenModelPath))
+            let vadModelName = URL(fileURLWithPath: snapshot.vadSettings.modelPath).lastPathComponent
+            appendLog(L.tr("log.vad_model", vadModelName, snapshot.vadSettings.modelPath))
+            appendLog(L.tr("log.qwen_vad_segmentation"))
         }
         if snapshot.outputDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             appendLog(L.tr("log.output_directory_follow"))
@@ -1240,14 +1445,16 @@ final class AppModel: ObservableObject {
                 for input in subtitleInputs { runFileResults[input]?.state = .skipped }
             }
 
-            if let modelPlan, let context, snapshot.translation.timing == .duringTranscription {
+            let canTranscribeMedia = hasMedia
+                && (usesQwen ? !snapshot.qwenModelPath.isEmpty : modelPlan != nil)
+            if canTranscribeMedia, let context, snapshot.translation.timing == .duringTranscription {
                 try await transcribeAndTranslatePipelined(
                     batchInputs: batchInputs, subtitleInputs: subtitleInputs, outputs: outputs,
                     modelPlan: modelPlan, context: context, snapshot: snapshot,
                     awaitsCoreMLConfirmation: awaitsCoreMLConfirmation
                 )
             } else {
-                if let modelPlan {
+                if canTranscribeMedia {
                     try await transcribe(
                         batchInputs, modelPlan: modelPlan, snapshot: snapshot,
                         awaitsCoreMLConfirmation: awaitsCoreMLConfirmation
@@ -1397,62 +1604,96 @@ final class AppModel: ObservableObject {
 
     private func transcribe(
         _ inputs: [BatchTranscriptionInput],
-        modelPlan: RuntimeModelPlan,
+        modelPlan: RuntimeModelPlan?,
         snapshot: AppConfigurationSnapshot,
         awaitsCoreMLConfirmation: Bool,
         pipelinePosition: (index: Int, count: Int)? = nil
     ) async throws {
         let transcribeWeight = snapshot.translation.isEnabled ? 0.85 : 1.0
-        let reports = try await TranscriptionService().transcribeBatch(
-            inputs: inputs,
-            whisperCLIPath: snapshot.whisperCLIPath,
-            modelPath: modelPlan.executionModelPath,
-            formats: snapshot.outputFormats,
-            sourceLanguage: snapshot.sourceLanguage,
-            translatesToEnglish: snapshot.translatesToEnglish,
-            usesTextContext: snapshot.usesTextContext,
-            vadSettings: snapshot.vadSettings,
-            onInputStageChange: { [weak self] index, stage in
-                await self?.updateAudioPreparation(
-                    input: inputs[index].inputURL, index: index, count: inputs.count,
-                    fraction: stage == .preparing ? 0 : nil,
-                    stage: stage.description, pipelinePosition: pipelinePosition, weight: transcribeWeight
-                )
-            },
-            onInputAudioProgress: { [weak self] index, fraction in
-                await self?.updateAudioPreparation(
-                    input: inputs[index].inputURL, index: index, count: inputs.count,
-                    fraction: fraction,
-                    stage: L.tr("stage.extracting_audio_progress", Int((fraction * 100).rounded())),
-                    pipelinePosition: pipelinePosition, weight: transcribeWeight
-                )
-            },
-            onInputFailure: { [weak self] index, failure in
-                await self?.recordFailure(failure, for: inputs[index].inputURL)
-            },
-            onStageChange: { [weak self] stage in
-                await self?.updateTranscriptionStage(
-                    stage, inputs: inputs, pipelinePosition: pipelinePosition, weight: transcribeWeight
-                )
-            },
-            onLog: { [weak self] line in
-                await self?.recordTranscriptionLog(line, expectsCoreML: awaitsCoreMLConfirmation)
-            },
-            onTranscriptionProgress: { [weak self] progress in
-                await self?.updateTranscriptionProgress(
-                    progress, pipelinePosition: pipelinePosition, weight: transcribeWeight
-                )
-            },
-            onSegment: { [weak self] segment in await self?.appendLiveSegment(segment) }
-        )
+        let onInputStageChange: @Sendable (Int, TranscriptionStage) async -> Void = { [weak self] index, stage in
+            await self?.updateAudioPreparation(
+                input: inputs[index].inputURL, index: index, count: inputs.count,
+                fraction: stage == .preparing ? 0 : nil,
+                stage: stage.description, pipelinePosition: pipelinePosition, weight: transcribeWeight
+            )
+        }
+        let onInputAudioProgress: @Sendable (Int, Double) async -> Void = { [weak self] index, fraction in
+            await self?.updateAudioPreparation(
+                input: inputs[index].inputURL, index: index, count: inputs.count,
+                fraction: fraction,
+                stage: L.tr("stage.extracting_audio_progress", Int((fraction * 100).rounded())),
+                pipelinePosition: pipelinePosition, weight: transcribeWeight
+            )
+        }
+        let onInputFailure: @Sendable (Int, String) async -> Void = { [weak self] index, failure in
+            await self?.recordFailure(failure, for: inputs[index].inputURL)
+        }
+        let onStageChange: @Sendable (TranscriptionStage) async -> Void = { [weak self] stage in
+            await self?.updateTranscriptionStage(
+                stage, inputs: inputs, pipelinePosition: pipelinePosition, weight: transcribeWeight
+            )
+        }
+        let onLog: @Sendable (String) async -> Void = { [weak self] line in
+            await self?.recordTranscriptionLog(line, expectsCoreML: awaitsCoreMLConfirmation)
+        }
+        let onTranscriptionProgress: @Sendable (Double) async -> Void = { [weak self] progress in
+            await self?.updateTranscriptionProgress(
+                progress, pipelinePosition: pipelinePosition, weight: transcribeWeight
+            )
+        }
+        let onSegment: @Sendable (TranscriptSegment) async -> Void = { [weak self] segment in
+            await self?.appendLiveSegment(segment)
+        }
+
+        let reports: [TranscriptionReport]
+        if snapshot.transcriptionEngine == .qwen3ASR {
+            reports = try await QwenTranscriptionService().transcribeBatch(
+                inputs: inputs,
+                qwenModelPath: snapshot.qwenModelPath,
+                vadModelPath: snapshot.vadSettings.modelPath,
+                formats: snapshot.outputFormats,
+                sourceLanguage: snapshot.sourceLanguage,
+                onInputStageChange: onInputStageChange,
+                onInputAudioProgress: onInputAudioProgress,
+                onInputFailure: onInputFailure,
+                onStageChange: onStageChange,
+                onLog: onLog,
+                onTranscriptionProgress: onTranscriptionProgress,
+                onSegment: onSegment
+            )
+        } else if let modelPlan {
+            reports = try await TranscriptionService().transcribeBatch(
+                inputs: inputs,
+                whisperCLIPath: snapshot.whisperCLIPath,
+                modelPath: modelPlan.executionModelPath,
+                formats: snapshot.outputFormats,
+                sourceLanguage: snapshot.sourceLanguage,
+                translatesToEnglish: snapshot.translatesToEnglish,
+                usesTextContext: snapshot.usesTextContext,
+                vadSettings: snapshot.vadSettings,
+                onInputStageChange: onInputStageChange,
+                onInputAudioProgress: onInputAudioProgress,
+                onInputFailure: onInputFailure,
+                onStageChange: onStageChange,
+                onLog: onLog,
+                onTranscriptionProgress: onTranscriptionProgress,
+                onSegment: onSegment
+            )
+        } else {
+            return
+        }
         if let report = reports.first(where: { !$0.whisperCommand.isEmpty }) {
-            appendLog(L.tr("log.whisper_command", report.whisperCommand))
+            appendLog(L.tr(
+                snapshot.transcriptionEngine == .qwen3ASR ? "log.qwen_command" : "log.whisper_command",
+                report.whisperCommand
+            ))
         }
         for (input, report) in zip(inputs, reports) {
             let id = input.inputURL
             runFileResults[id]?.transcription = report
             if report.failure != nil { continue }
-            if snapshot.vadSettings.isEnabled, !report.containsTranscriptContent {
+            if (snapshot.vadSettings.isEnabled || snapshot.transcriptionEngine == .qwen3ASR),
+               !report.containsTranscriptContent {
                 runFileResults[id]?.state = .noSpeech
                 appendLog(L.tr("log.vad_no_speech_file", id.lastPathComponent))
             } else {
@@ -1563,7 +1804,7 @@ final class AppModel: ObservableObject {
         batchInputs: [BatchTranscriptionInput],
         subtitleInputs: [URL],
         outputs: [URL: PlannedFileOutputs],
-        modelPlan: RuntimeModelPlan,
+        modelPlan: RuntimeModelPlan?,
         context: TranslationContext,
         snapshot: AppConfigurationSnapshot,
         awaitsCoreMLConfirmation: Bool
@@ -2000,6 +2241,9 @@ private enum Keys {
     static let customHuggingFaceEndpoint = "customHuggingFaceEndpoint"
     static let translationSettings = "translationSettings"
     static let autoCheckUpdates = "autoCheckUpdates"
+    static let selectedTranscriptionModelID = "selectedTranscriptionModelID"
+    static let manualTranscriptionModelPaths = "manualTranscriptionModelPaths"
+    static let advancedOptionsDisplayMode = "advancedOptionsDisplayMode"
 }
 
 private enum HuggingFaceDownloadError: LocalizedError {
