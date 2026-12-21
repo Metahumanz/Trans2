@@ -84,7 +84,7 @@ brew install cmake python@3.11
 # 跑测试
 swift test --disable-sandbox
 
-# 产出 dist/Trans2.app、zip 与 dmg
+# 产出 dist/ 下的 zip 与 dmg（构建用的 .app 会在打包后清理）
 ./Scripts/package-app.sh "$(cat VERSION)"
 ```
 

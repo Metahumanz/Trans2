@@ -238,7 +238,8 @@ else
   rm -f "$DMG"
 fi
 rm -rf "$STAGE"
+rm -rf "$APP"
 
 echo "Done:"
-echo "  $APP"
 echo "  $ZIP"
+[ -f "$DMG" ] && echo "  $DMG"
