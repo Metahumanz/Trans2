@@ -6,7 +6,15 @@ struct Trans2App: App {
     @StateObject private var model: AppModel
 
     init() {
+        #if DEBUG
+        // Screenshot/UI checks can use a throwaway defaults suite so they do
+        // not rewrite the developer's real task settings.
+        let debugSuite = ProcessInfo.processInfo.environment["TRANS2_DEBUG_DEFAULTS_SUITE"]
+        let debugDefaults = debugSuite.flatMap { $0.isEmpty ? nil : UserDefaults(suiteName: $0) }
+        let createdModel = debugDefaults.map { AppModel(defaults: $0) } ?? AppModel()
+        #else
         let createdModel = AppModel()
+        #endif
         _model = StateObject(wrappedValue: createdModel)
         #if DEBUG
         DebugDriverMonitor.installShared(model: createdModel)
@@ -17,7 +25,7 @@ struct Trans2App: App {
         WindowGroup("Trans2") {
             ContentView()
                 .environmentObject(model)
-                .frame(minWidth: 980, minHeight: 720)
+                .frame(minWidth: 820, minHeight: 700)
         }
         .windowResizability(.contentSize)
     }
@@ -112,6 +120,8 @@ final class DebugDriverMonitor {
             model.appLanguage = language
         case "appearance":
             NSApp.appearance = NSAppearance(named: payload == "light" ? .aqua : .darkAqua)
+        case "translation":
+            model.translationSettings.isEnabled = payload == "on"
         case "resize", "resize-content":
             // The SwiftUI content view is the root layout here (the toolbar
             // lives in the title bar), so a content-rect resize targets the
