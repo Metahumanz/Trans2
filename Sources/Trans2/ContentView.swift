@@ -439,6 +439,11 @@ struct PersistentActionBar: View {
         if model.isDownloadingRuntime {
             return model.statusText
         }
+        if model.mediaAdditionFeedbackIsWarning,
+           !model.mediaAdditionFeedback.isEmpty,
+           model.startDisabledReason == nil || model.startDisabledReason == .noInputFiles {
+            return model.mediaAdditionFeedback
+        }
         if let reason = model.startDisabledReason {
             return disabledReasonText(reason)
         }
@@ -579,6 +584,11 @@ struct PersistentActionBar: View {
 
     private var setupAccessibilityValue: String {
         if model.isScanningMedia { return L.tr("media.scanning") }
+        if model.mediaAdditionFeedbackIsWarning,
+           !model.mediaAdditionFeedback.isEmpty,
+           model.startDisabledReason == nil || model.startDisabledReason == .noInputFiles {
+            return model.mediaAdditionFeedback
+        }
         if let reason = model.startDisabledReason {
             return disabledReasonText(reason)
         }

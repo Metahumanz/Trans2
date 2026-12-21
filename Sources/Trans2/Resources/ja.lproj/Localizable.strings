@@ -629,5 +629,6 @@
 "privacy.badge.local" = "すべてこの Mac 内";
 "privacy.badge.online_translation" = "ローカル文字起こし · オンライン翻訳";
 "privacy.badge.online_subtitles" = "字幕オンライン翻訳";
+"privacy.online_subtitles_summary" = "字幕テキストは %@ に送信されます。";
 "vad.shared_note" = "Whisper と Qwen3-ASR はこの VAD 設定を共有します。";
 "vad.reset_defaults" = "デフォルトに戻す";

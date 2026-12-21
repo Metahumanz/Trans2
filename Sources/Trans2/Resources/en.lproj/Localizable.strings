@@ -629,5 +629,6 @@
 "privacy.badge.local" = "All on this Mac";
 "privacy.badge.online_translation" = "Local transcription · online translation";
 "privacy.badge.online_subtitles" = "Online subtitle translation";
+"privacy.online_subtitles_summary" = "Subtitle text is sent to %@.";
 "vad.shared_note" = "Whisper and Qwen3-ASR share these VAD settings.";
 "vad.reset_defaults" = "Reset to defaults";

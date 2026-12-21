@@ -629,5 +629,6 @@
 "privacy.badge.local" = "全部本机处理";
 "privacy.badge.online_translation" = "本地转写 · 在线翻译";
 "privacy.badge.online_subtitles" = "字幕在线翻译";
+"privacy.online_subtitles_summary" = "字幕文本会发送给 %@。";
 "vad.shared_note" = "Whisper 与 Qwen3-ASR 共用这组 VAD 参数。";
 "vad.reset_defaults" = "恢复默认";
