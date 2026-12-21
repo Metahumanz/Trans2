@@ -117,6 +117,20 @@ private struct GeneralSettingsTab: View {
                 .padding(.vertical, 4)
             }
 
+            GroupBox(L.tr("settings.workbench.section")) {
+                LabeledRow(title: L.tr("advanced.display.mode_label")) {
+                    Picker(L.tr("advanced.display.mode_label"), selection: $model.advancedOptionsDisplayMode) {
+                        ForEach(AdvancedOptionsDisplayMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(width: 200, alignment: .leading)
+                }
+                .padding(.vertical, 4)
+            }
+
             GroupBox(L.tr("settings.updates")) {
                 VStack(alignment: .leading, spacing: 10) {
                     LabeledRow(title: L.tr("settings.current_version")) {
@@ -226,6 +240,10 @@ private struct GeneralSettingsTab: View {
 private struct RuntimeSettingsTab: View {
     @EnvironmentObject private var model: AppModel
 
+    private var qwenModels: [TranscriptionModelOption] {
+        model.availableTranscriptionModels.filter { $0.engine == .qwen3ASR }
+    }
+
     var body: some View {
         SettingsPane {
             GroupBox(L.tr("settings.section.paths")) {
@@ -271,6 +289,56 @@ private struct RuntimeSettingsTab: View {
                                 .lineLimit(2)
                         }
                     }
+                }
+                .padding(.vertical, 4)
+            }
+
+            GroupBox(L.tr("settings.qwen_models")) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if qwenModels.isEmpty {
+                        Text(L.tr("model.scan.none"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(qwenModels) { option in
+                            HStack(alignment: .center, spacing: 8) {
+                                Image(systemName: option.id == model.selectedTranscriptionModelID
+                                    ? "checkmark.circle.fill"
+                                    : "circle")
+                                    .foregroundStyle(option.id == model.selectedTranscriptionModelID
+                                        ? Color.accentColor
+                                        : Color.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(option.name)
+                                    Text(URL(fileURLWithPath: option.path).lastPathComponent)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .help(option.path)
+                                }
+                                Spacer(minLength: 8)
+                                if let badge = option.badge {
+                                    Text(badge)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+
+                    HStack {
+                        Button(L.tr("workbench.model_selector.scan")) {
+                            model.scanLocalTranscriptionModels()
+                        }
+                        .controlSize(.small)
+                        Spacer()
+                    }
+
+                    Text(L.tr("settings.qwen_models.note"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.vertical, 4)
             }

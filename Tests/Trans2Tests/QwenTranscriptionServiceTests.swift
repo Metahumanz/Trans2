@@ -33,6 +33,50 @@ struct QwenTranscriptionServiceTests {
     }
 
     @Test
+    func cueRangesHonorVADPaddingAndSilenceSettings() {
+        let ranges = QwenTranscriptionService.cueRanges(
+            speechRanges: [
+                (start: 0, end: 1_000),
+                (start: 1_500, end: 2_000),
+            ],
+            totalSamples: 4_000,
+            sampleRate: 1_000,
+            paddingMs: 0,
+            maxGapMs: 300
+        )
+        #expect(ranges == [0..<1_000, 1_500..<2_000])
+
+        let merged = QwenTranscriptionService.cueRanges(
+            speechRanges: [
+                (start: 0, end: 1_000),
+                (start: 1_500, end: 2_000),
+            ],
+            totalSamples: 4_000,
+            sampleRate: 1_000,
+            paddingMs: 0,
+            maxGapMs: 700
+        )
+        #expect(merged == [0..<2_000])
+    }
+
+    @Test
+    func qwenVADOptionsComeFromTheTaskSettings() {
+        var settings = VADSettings.default
+        settings.threshold = 0.65
+        settings.minSpeechDurationMs = 400
+        settings.minSilenceDurationMs = 800
+        settings.speechPadMs = 150
+
+        let options = QwenTranscriptionService.vadOptions(from: settings)
+        #expect(options.threshold == 0.65)
+        #expect(options.minSpeechMs == 400)
+        #expect(options.minSilenceMs == 800)
+        // Padding is applied once in cueRanges so the slider has an exact
+        // effect on subtitle boundaries.
+        #expect(options.speechPadMs == 0)
+    }
+
+    @Test
     func writeProducesValidSRTAndVTT() throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: "trans2-qwen-tests-\(UUID().uuidString)")

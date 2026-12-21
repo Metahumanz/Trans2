@@ -21,6 +21,7 @@ struct QwenTranscriptionService {
         inputs: [BatchTranscriptionInput],
         qwenModelPath: String,
         vadModelPath: String,
+        vadSettings: VADSettings,
         formats: Set<OutputFormat>,
         sourceLanguage: String,
         onInputStageChange: @escaping @Sendable (Int, TranscriptionStage) async -> Void,
@@ -109,6 +110,7 @@ struct QwenTranscriptionService {
             }
             let vadSession = try vadModel.vadSession()
             let session = try qwenModel.session()
+            let vadOptions = Self.vadOptions(from: vadSettings)
             let supportedLanguages = (try? qwenModel.capabilities.languages) ?? []
             let languageHint: String? = {
                 guard sourceLanguage != WhisperLanguage.autoCode else { return nil }
@@ -119,11 +121,13 @@ struct QwenTranscriptionService {
             for (entryPosition, entry) in prepared.enumerated() {
                 try Task.checkCancellation()
                 let pcm = try WAVPCM16Reader.load(url: entry.wav)
-                let vad = try await vadSession.run(pcm, options: VadOptions())
+                let vad = try await vadSession.run(pcm, options: vadOptions)
                 let ranges = Self.cueRanges(
                     vadSegments: vad.segments,
                     totalSamples: pcm.count,
-                    sampleRate: sampleRate
+                    sampleRate: sampleRate,
+                    paddingMs: vadSettings.speechPadMs,
+                    maxGapMs: vadSettings.minSilenceDurationMs
                 )
                 var cues: [Cue] = []
                 var detectedLanguage: String?
@@ -209,25 +213,44 @@ struct QwenTranscriptionService {
     /// Merge adjacent VAD speech spans into subtitle cues. The defaults were
     /// tuned on the local 1.7B benchmark: 10 s maximum cue, 0.7 s maximum gap,
     /// and 100 ms padding on both sides without overlapping the next cue.
+    static func vadOptions(from settings: VADSettings) -> VadOptions {
+        VadOptions(
+            threshold: settings.threshold,
+            negThreshold: -1,
+            minSpeechMs: Int32(clamping: settings.minSpeechDurationMs),
+            minSilenceMs: Int32(clamping: settings.minSilenceDurationMs),
+            speechPadMs: 0,
+            maxSpeechMs: 0
+        )
+    }
+
     static func cueRanges(
         vadSegments: [VadSegment],
         totalSamples: Int,
-        sampleRate: Int = 16_000
+        sampleRate: Int = 16_000,
+        paddingMs: Int = 100,
+        maxGapMs: Int = 700
     ) -> [Range<Int>] {
         cueRanges(
             speechRanges: vadSegments.map { (start: $0.startSample, end: $0.endSample) },
             totalSamples: totalSamples,
-            sampleRate: sampleRate
+            sampleRate: sampleRate,
+            paddingMs: paddingMs,
+            maxGapMs: maxGapMs
         )
     }
 
     static func cueRanges(
         speechRanges: [(start: Int64, end: Int64)],
         totalSamples: Int,
-        sampleRate: Int = 16_000
+        sampleRate: Int = 16_000,
+        paddingMs: Int = 100,
+        maxGapMs: Int = 700
     ) -> [Range<Int>] {
         let maxCueSamples = sampleRate * 10
-        let maxGapSamples = Int(Double(sampleRate) * 0.7)
+        let maxGapSamples = Int(
+            Double(sampleRate) * Double(max(0, maxGapMs)) / 1_000.0
+        )
         var groups: [(Int, Int)] = []
         for segment in speechRanges {
             let start = max(0, min(totalSamples, Int(segment.start)))
@@ -242,7 +265,9 @@ struct QwenTranscriptionService {
             }
         }
 
-        let padding = sampleRate / 10
+        let padding = Int(
+            Double(sampleRate) * Double(max(0, paddingMs)) / 1_000.0
+        )
         var result: [Range<Int>] = []
         for group in groups {
             var start = max(0, group.0 - padding)

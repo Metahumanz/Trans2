@@ -122,6 +122,8 @@ final class DebugDriverMonitor {
             NSApp.appearance = NSAppearance(named: payload == "light" ? .aqua : .darkAqua)
         case "translation":
             model.translationSettings.isEnabled = payload == "on"
+        case "advanced":
+            model.advancedOptionsDisplayMode = payload == "visible" ? .alwaysVisible : .autoCollapse
         case "resize", "resize-content":
             // The SwiftUI content view is the root layout here (the toolbar
             // lives in the title bar), so a content-rect resize targets the

@@ -383,17 +383,36 @@ struct RunStatusCard: View {
 
     // MARK: stage trail
 
+    private var taskKind: TaskPlanKind {
+        model.lastRunTaskKind
+    }
+
+    private var showsTranscriptionStage: Bool {
+        taskKind != .translateOnly && taskKind != .nothing
+    }
+
     private var showsTranslationStage: Bool {
-        model.lastRunTranslationWasEnabled
+        switch taskKind {
+        case .transcribeAndTranslate, .translateOnly:
+            return true
+        case .transcribeOnly:
+            return false
+        case .nothing:
+            return model.lastRunTranslationWasEnabled
+        }
     }
 
     private var stageTrail: some View {
         HStack(spacing: 16) {
-            stageChip(L.tr("run.stage.prepare"), state: prepareState)
-            stageConnector(after: prepareState)
-            stageChip(L.tr("run.stage.transcribe"), state: transcribeState)
+            if showsTranscriptionStage {
+                stageChip(L.tr("run.stage.prepare"), state: prepareState)
+                stageConnector(after: prepareState)
+                stageChip(L.tr("run.stage.transcribe"), state: transcribeState)
+            }
             if showsTranslationStage {
-                stageConnector(after: transcribeState)
+                if showsTranscriptionStage {
+                    stageConnector(after: transcribeState)
+                }
                 stageChip(L.tr("run.stage.translate"), state: translateState)
             }
             Spacer(minLength: 0)
@@ -425,6 +444,14 @@ struct RunStatusCard: View {
     }
 
     private var translateState: StageState {
+        if taskKind == .translateOnly {
+            switch phase {
+            case .preparingInputs, .pipelined, .translatingFiles, .stopping:
+                return .active
+            case .transcribingBatch:
+                return .pending
+            }
+        }
         switch phase {
         case .preparingInputs, .transcribingBatch:
             return .pending
@@ -670,7 +697,9 @@ struct RunWorkspaceView: View {
     private var phaseTitle: String {
         switch phase {
         case .preparingInputs:
-            return L.tr("run.title.preparing")
+            return L.tr(model.lastRunTaskKind == .translateOnly
+                ? "run.title.preparing_translation"
+                : "run.title.preparing")
         case .transcribingBatch:
             return L.tr("run.title.batch")
         case .pipelined:
@@ -689,7 +718,14 @@ struct RunWorkspaceView: View {
             if fileName.isEmpty {
                 return L.tr("status.processing", min(currentIndex + 1, max(total, 1)), total)
             }
-            return L.tr("bar.stage.preparing", min(currentIndex + 1, max(total, 1)), total, fileName)
+            return L.tr(
+                model.lastRunTaskKind == .translateOnly
+                    ? "bar.stage.preparing_translation"
+                    : "bar.stage.preparing",
+                min(currentIndex + 1, max(total, 1)),
+                total,
+                fileName
+            )
         case .transcribingBatch:
             return L.tr("run.subtitle.batch")
         case let .pipelined(currentIndex, totalFiles, translatedFiles):
@@ -723,7 +759,7 @@ struct RunWorkspaceView: View {
                         L.tr("workbench.model_selector.title"),
                         URL(fileURLWithPath: snapshot.qwenModelPath).lastPathComponent
                     )
-                    snapshotRow(L.tr("vad.title"), L.tr("workbench.qwen_vad_badge"))
+                    snapshotRow(L.tr("vad.title"), vadSummary(snapshot.vadSettings, required: true))
                 } else {
                     snapshotRow(
                         L.tr("label.acceleration_mode"),
@@ -774,8 +810,8 @@ struct RunWorkspaceView: View {
         }
     }
 
-    private func vadSummary(_ settings: VADSettings) -> String {
-        guard settings.isEnabled else { return L.tr("common.off") }
+    private func vadSummary(_ settings: VADSettings, required: Bool = false) -> String {
+        guard settings.isEnabled || required else { return L.tr("common.off") }
         return L.tr(
             "vad.summary",
             String(format: "%.2f", settings.threshold),
@@ -905,9 +941,7 @@ struct RunResultView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 if failureCount == 0 {
-                    Text(model.lastRunTranslationWasEnabled
-                        ? L.tr("result.success.title.translate")
-                        : L.tr("result.success.title"))
+                    Text(resultSuccessTitle)
                         .font(.system(size: UITypographyScale.scaled(22), weight: .semibold))
                 }
                 Text(failureCount == 0
@@ -960,6 +994,21 @@ struct RunResultView: View {
         }
     }
 
+    private var resultSuccessTitle: String {
+        switch model.lastRunTaskKind {
+        case .translateOnly:
+            return L.tr("result.success.title.translate_only")
+        case .transcribeAndTranslate:
+            return L.tr("result.success.title.translate")
+        case .transcribeOnly:
+            return L.tr("result.success.title")
+        case .nothing:
+            return model.lastRunTranslationWasEnabled
+                ? L.tr("result.success.title.translate")
+                : L.tr("result.success.title")
+        }
+    }
+
     private func noSpeechBody(fileNames: [String], outputFiles: [URL]) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 8) {
@@ -971,7 +1020,9 @@ struct RunResultView: View {
             }
             Text(L.tr("result.no_speech.title"))
                 .font(.system(size: UITypographyScale.scaled(22), weight: .semibold))
-            Text(L.tr("result.no_speech.detail"))
+            Text(L.tr(model.lastRunTranscriptionEngine == .qwen3ASR
+                ? "result.no_speech.detail.qwen"
+                : "result.no_speech.detail"))
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(fileNames.enumerated()), id: \.offset) { _, name in

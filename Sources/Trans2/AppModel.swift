@@ -75,6 +75,11 @@ final class AppModel: ObservableObject {
             if let data = try? JSONEncoder().encode(translationSettings) {
                 defaults.set(data, forKey: Keys.translationSettings)
             }
+            // Translated subtitles are always SRT, so keep the visible format
+            // selection in sync with what the run will actually write.
+            if translationSettings.isEnabled, !outputFormats.contains(.srt) {
+                outputFormats.insert(.srt)
+            }
         }
     }
     @Published var autoCheckUpdates: Bool {
@@ -87,8 +92,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var downloadedUpdate: URL?
     @Published private(set) var providers: [Provider] = []
     @Published private(set) var activeProviderID: String?
+    @Published private(set) var activeProviderHasKey = false
     @Published private(set) var lastRunTranslationWasEnabled = false
     @Published private(set) var lastRunTranslationTarget: Language = .zh
+    @Published private(set) var lastRunTaskKind: TaskPlanKind = .nothing
+    @Published private(set) var lastRunTranscriptionEngine: TranscriptionEngine = .whisper
     /// Segment-level progress of the file currently being translated.
     @Published private(set) var activeCueProgress: CueProgress?
     /// Start of the running batch; views tick elapsed time from it.
@@ -150,6 +158,8 @@ final class AppModel: ObservableObject {
     private var vadCLICheckTask: Task<Void, Never>?
     private var previewLoadGeneration = 0
     private var mediaScanTask: Task<Void, Never>?
+    private var mediaFeedbackClearTask: Task<Void, Never>?
+    var mediaFeedbackDisplayDuration: Duration = .seconds(3)
     private lazy var historyStore = TranscriptionHistoryStore()
     private let completionNotifier: CompletionNotifier
     private let mediaURLExpander: @Sendable ([URL]) async -> [URL]
@@ -198,10 +208,16 @@ final class AppModel: ObservableObject {
             : resolvedModelPath
         let storedFormats = defaults.array(forKey: Keys.outputFormats) as? [String]
         let storedTranslationSettings = defaults.data(forKey: Keys.translationSettings)
+        let initialTranslationSettings = storedTranslationSettings
+            .flatMap { try? JSONDecoder().decode(TranslationSettings.self, from: $0) }
+            ?? TranslationSettings()
         let storedAccelerationMode = defaults.string(forKey: Keys.accelerationMode)
         var selectedFormats = Set((storedFormats ?? []).compactMap(OutputFormat.init(rawValue:)))
         if selectedFormats.isEmpty {
             selectedFormats = [.txt, .srt]
+        }
+        if initialTranslationSettings.isEnabled {
+            selectedFormats.insert(.srt)
         }
         let storedSourceLanguage = defaults.string(forKey: Keys.sourceLanguage) ?? WhisperLanguage.autoCode
         let storedVADSettings = defaults.data(forKey: Keys.vadSettings)
@@ -239,8 +255,7 @@ final class AppModel: ObservableObject {
             rawValue: defaults.string(forKey: Keys.advancedOptionsDisplayMode) ?? ""
         ) ?? .autoCollapse
         vadSettings = storedVADSettings
-        translationSettings = storedTranslationSettings
-            .flatMap { try? JSONDecoder().decode(TranslationSettings.self, from: $0) } ?? TranslationSettings()
+        translationSettings = initialTranslationSettings
         huggingFaceDownloadSource = initialHFSource
         customHuggingFaceEndpoint = initialCustomHFEndpoint
         if storedHFSource == nil {
@@ -301,6 +316,54 @@ final class AppModel: ObservableObject {
 
     var canStart: Bool {
         startDisabledReason == nil && !isScanningMedia
+    }
+
+    var taskPlan: TaskPlan {
+        TaskPlan(
+            inputs: inputFiles,
+            translation: translationSettings,
+            outputFormats: outputFormats
+        )
+    }
+
+    /// Context-aware privacy copy for the current task settings. Media stays
+    /// local; online translation sends only subtitle text to the provider.
+    var privacySummary: String {
+        guard translationSettings.isEnabled else {
+            return L.tr("privacy.all_local")
+        }
+        switch translationSettings.backend {
+        case .ollama:
+            return L.tr("privacy.all_local")
+        case .api:
+            if let provider = activeProvider {
+                return L.tr("privacy.online_api", provider.name)
+            }
+            return L.tr("privacy.online_unconfigured")
+        }
+    }
+
+    /// Short, task-aware badge for the workbench header. The longer
+    /// `privacySummary` stays in the bottom bar and sidebar footer.
+    var privacyBadgeText: String {
+        guard translationSettings.isEnabled else {
+            return L.tr("privacy.badge.local")
+        }
+        switch translationSettings.backend {
+        case .ollama:
+            return L.tr("privacy.badge.local")
+        case .api:
+            if !inputFiles.isEmpty, taskPlan.mediaInputCount == 0 {
+                return L.tr("privacy.badge.online_subtitles")
+            }
+            return L.tr("privacy.badge.online_translation")
+        }
+    }
+
+    var privacyBadgeSystemImage: String {
+        translationSettings.isEnabled && translationSettings.backend == .api
+            ? "globe"
+            : "lock.shield"
     }
 
     /// CLI / model are blockers; a missing Core ML encoder is only an
@@ -379,6 +442,8 @@ final class AppModel: ObservableObject {
             vadCLICapability: usesQwen ? .supported : vadCLICapability,
             translationEnabled: translationSettings.isEnabled,
             hasTranslationProvider: translationSettings.backend == .ollama || activeProvider != nil,
+            translationProviderHasKey: translationSettings.backend == .ollama
+                || (activeProvider.map { !$0.requiresKey || activeProviderHasKey } ?? false),
             translationModelReady: translationModelName.isEmpty == false,
             hasMediaInputs: !inputMediaFiles.isEmpty
         )
@@ -517,7 +582,24 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Refresh the cached key availability without reading the secret file
+    /// from every SwiftUI body evaluation.
+    private func refreshActiveProviderKeyAvailability() {
+        guard let provider = activeProvider else {
+            activeProviderHasKey = false
+            return
+        }
+        guard provider.requiresKey else {
+            activeProviderHasKey = true
+            return
+        }
+        let hydrated = try? providerStore.hydrate(provider)
+        let key = hydrated?.apiKey.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        activeProviderHasKey = !key.isEmpty
+    }
+
     private func loadProviderState() {
+        defer { refreshActiveProviderKeyAvailability() }
         do {
             try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
             try providerStore.load(from: providersFileURL)
@@ -559,6 +641,7 @@ final class AppModel: ObservableObject {
             try providerStore.save(to: providersFileURL)
             providers = providerStore.providers
             activeProviderID = providerStore.activeID
+            refreshActiveProviderKeyAvailability()
             return saved
         } catch {
             appendLog(L.tr("translation.log.provider_save_failed", error.localizedDescription))
@@ -573,6 +656,7 @@ final class AppModel: ObservableObject {
             try providerStore.save(to: providersFileURL)
             providers = providerStore.providers
             activeProviderID = providerStore.activeID
+            refreshActiveProviderKeyAvailability()
             return true
         } catch {
             appendLog(L.tr("translation.log.provider_delete_failed", error.localizedDescription))
@@ -585,6 +669,7 @@ final class AppModel: ObservableObject {
         do {
             try providerStore.clearSecret(for: id)
             providers = providerStore.providers
+            refreshActiveProviderKeyAvailability()
             return true
         } catch {
             appendLog(L.tr("translation.log.provider_key_clear_failed", error.localizedDescription))
@@ -597,6 +682,7 @@ final class AppModel: ObservableObject {
             try providerStore.setActive(id: id)
             try providerStore.save(to: providersFileURL)
             activeProviderID = providerStore.activeID
+            refreshActiveProviderKeyAvailability()
         } catch {
             appendLog(L.tr("translation.log.provider_save_failed", error.localizedDescription))
         }
@@ -630,6 +716,7 @@ final class AppModel: ObservableObject {
             try providerStore.save(to: providersFileURL)
             providers = providerStore.providers
             activeProviderID = providerStore.activeID
+            refreshActiveProviderKeyAvailability()
             if announce {
                 appendLog(L.tr("translation.log.imported", imported))
             }
@@ -818,6 +905,8 @@ final class AppModel: ObservableObject {
         // rejected until the batch ends.
         guard !isRunning, !isScanningMedia else { return }
         guard !urls.isEmpty else { return }
+        mediaFeedbackClearTask?.cancel()
+        mediaFeedbackClearTask = nil
         isScanningMedia = true
         mediaAdditionFeedback = L.tr("media.scanning")
         statusText = L.tr("media.scanning")
@@ -852,10 +941,29 @@ final class AppModel: ObservableObject {
             outputDirectoryPath = ""
         }
         mediaAdditionFeedback = L.tr("media.added_count", additions.count)
+        scheduleMediaFeedbackClear()
+    }
+
+    /// The "Added N files" confirmation should not permanently replace the
+    /// current readiness/blocker line in the bottom bar.
+    private func scheduleMediaFeedbackClear() {
+        mediaFeedbackClearTask?.cancel()
+        let feedback = mediaAdditionFeedback
+        let delay = mediaFeedbackDisplayDuration
+        mediaFeedbackClearTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self,
+                  self.mediaAdditionFeedback == feedback else { return }
+            self.mediaAdditionFeedback = ""
+            self.mediaFeedbackClearTask = nil
+        }
     }
 
     func clearInputFiles() {
         guard !isBusy else { return }
+        mediaFeedbackClearTask?.cancel()
+        mediaFeedbackClearTask = nil
+        mediaAdditionFeedback = ""
         inputFiles.removeAll()
     }
 
@@ -1050,6 +1158,16 @@ final class AppModel: ObservableObject {
         vadSettings.modelPath = ""
     }
 
+    func resetVADTuningDefaults() {
+        var reset = vadSettings
+        let defaults = VADSettings.default
+        reset.threshold = defaults.threshold
+        reset.minSpeechDurationMs = defaults.minSpeechDurationMs
+        reset.minSilenceDurationMs = defaults.minSilenceDurationMs
+        reset.speechPadMs = defaults.speechPadMs
+        vadSettings = reset
+    }
+
     func downloadVADModel() {
         guard !isBusy else { return }
         guard resolvedHuggingFaceBaseURL != nil else {
@@ -1150,6 +1268,9 @@ final class AppModel: ObservableObject {
     }
 
     func setFormat(_ format: OutputFormat, enabled: Bool) {
+        if !enabled, format == .srt, translationSettings.isEnabled {
+            return
+        }
         if enabled {
             outputFormats.insert(format)
             return
@@ -1251,6 +1372,13 @@ final class AppModel: ObservableObject {
         )
         lastRunTranslationWasEnabled = translationSettings.isEnabled
         lastRunTranslationTarget = translationSettings.targetLanguage
+        let plan = TaskPlan(
+            inputs: snapshot.inputFiles,
+            translation: snapshot.translation,
+            outputFormats: snapshot.outputFormats
+        )
+        lastRunTaskKind = plan.kind
+        lastRunTranscriptionEngine = usesQwen ? .qwen3ASR : .whisper
         activeSnapshot = snapshot
 
         let outputs = outputPlan(inputs: snapshot.inputFiles, directoryPath: snapshot.outputDirectoryPath,
@@ -1276,6 +1404,9 @@ final class AppModel: ObservableObject {
     /// "New Task" / "Adjust Options"); queue and settings are preserved.
     func dismissOutcome() {
         lastOutcome = nil
+        // A new setup pass should not show the previous run's per-file
+        // badges. The queue and options stay, but the next run starts clean.
+        runFileResults = [:]
     }
 
     func selectResultFile(id: URL?) {
@@ -1406,6 +1537,10 @@ final class AppModel: ObservableObject {
             let vadModelName = URL(fileURLWithPath: snapshot.vadSettings.modelPath).lastPathComponent
             appendLog(L.tr("log.vad_model", vadModelName, snapshot.vadSettings.modelPath))
             appendLog(L.tr("log.qwen_vad_segmentation"))
+            appendLog(L.tr("log.vad_threshold", snapshot.vadSettings.threshold))
+            appendLog(L.tr("log.vad_min_speech", Int64(snapshot.vadSettings.minSpeechDurationMs)))
+            appendLog(L.tr("log.vad_min_silence", Int64(snapshot.vadSettings.minSilenceDurationMs)))
+            appendLog(L.tr("log.vad_speech_pad", Int64(snapshot.vadSettings.speechPadMs)))
         }
         if snapshot.outputDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             appendLog(L.tr("log.output_directory_follow"))
@@ -1651,6 +1786,7 @@ final class AppModel: ObservableObject {
                 inputs: inputs,
                 qwenModelPath: snapshot.qwenModelPath,
                 vadModelPath: snapshot.vadSettings.modelPath,
+                vadSettings: snapshot.vadSettings,
                 formats: snapshot.outputFormats,
                 sourceLanguage: snapshot.sourceLanguage,
                 onInputStageChange: onInputStageChange,

@@ -110,6 +110,7 @@ enum StartDisabledReason: Equatable {
     case unsupportedVADCLI
     case noOutputFormats
     case missingTranslationProvider
+    case missingTranslationKey
     case missingTranslationModel
     case nothingToDo
 }
@@ -186,6 +187,7 @@ enum TaskPresentation {
         vadCLICapability: WhisperCLICapability = .supported,
         translationEnabled: Bool = false,
         hasTranslationProvider: Bool = true,
+        translationProviderHasKey: Bool = true,
         translationModelReady: Bool = true,
         hasMediaInputs: Bool = true
     ) -> StartDisabledReason? {
@@ -200,6 +202,7 @@ enum TaskPresentation {
         }
         if translationEnabled {
             if !hasTranslationProvider { return .missingTranslationProvider }
+            if !translationProviderHasKey { return .missingTranslationKey }
             if !translationModelReady { return .missingTranslationModel }
         }
         // Subtitle-only queues never touch whisper; they only need translation.

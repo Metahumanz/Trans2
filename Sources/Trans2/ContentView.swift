@@ -360,7 +360,14 @@ struct PersistentActionBar: View {
             if fileName.isEmpty {
                 return L.tr("status.processing", nextIndex, total)
             }
-            return L.tr("bar.stage.preparing", nextIndex, total, fileName)
+            return L.tr(
+                model.lastRunTaskKind == .translateOnly
+                    ? "bar.stage.preparing_translation"
+                    : "bar.stage.preparing",
+                nextIndex,
+                total,
+                fileName
+            )
         case let .transcribingBatch(totalFiles):
             return L.tr("bar.stage.transcribing", totalFiles)
         case let .pipelined(currentIndex, totalFiles, translatedFiles):
@@ -421,7 +428,7 @@ struct PersistentActionBar: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: 420, alignment: .leading)
-            Text(L.tr("privacy.local"))
+            Text(model.privacySummary)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -432,11 +439,11 @@ struct PersistentActionBar: View {
         if model.isDownloadingRuntime {
             return model.statusText
         }
-        if !model.mediaAdditionFeedback.isEmpty { return model.mediaAdditionFeedback }
         if let reason = model.startDisabledReason {
             return disabledReasonText(reason)
         }
-        return L.tr("bar.ready_files", model.inputFiles.count)
+        if !model.mediaAdditionFeedback.isEmpty { return model.mediaAdditionFeedback }
+        return model.taskPlan.readyStatusText
     }
 
     private func disabledReasonText(_ reason: StartDisabledReason) -> String {
@@ -459,6 +466,8 @@ struct PersistentActionBar: View {
             return L.tr("bar.reason.formats")
         case .missingTranslationProvider:
             return L.tr("translation.error.no_provider")
+        case .missingTranslationKey:
+            return L.tr("bar.reason.translation_key")
         case .missingTranslationModel:
             return L.tr("translation.error.missing_model")
         case .nothingToDo:
@@ -483,13 +492,18 @@ struct PersistentActionBar: View {
                 successTrailing
             case .noSpeech:
                 HStack(spacing: 12) {
-                    Button(L.tr("options.adjust")) { model.dismissOutcome() }
-                        .buttonStyle(.bordered)
-                    Button(L.tr("result.retry_without_vad")) {
-                        model.retryTranscriptionWithoutVAD()
+                    if model.lastRunTranscriptionEngine == .qwen3ASR {
+                        Button(L.tr("options.adjust")) { model.dismissOutcome() }
+                            .buttonStyle(.borderedProminent)
+                    } else {
+                        Button(L.tr("options.adjust")) { model.dismissOutcome() }
+                            .buttonStyle(.bordered)
+                        Button(L.tr("result.retry_without_vad")) {
+                            model.retryTranscriptionWithoutVAD()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!model.canStart)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!model.canStart)
                 }
             case .failed:
                 Button(L.tr("bar.view_logs"), action: openLogs)
@@ -534,20 +548,16 @@ struct PersistentActionBar: View {
 
     private var successTrailing: some View {
         HStack(spacing: 12) {
-            Button(L.tr("result.new_task")) {
+            Button(L.tr("options.adjust")) {
                 model.dismissOutcome()
             }
             .buttonStyle(.bordered)
+            .help(L.tr("result.adjust.help"))
 
             Button {
                 model.revealSelectedResultInFinder()
             } label: {
-                Label(
-                    model.previewFiles.isEmpty
-                        ? L.tr("result.show_selected_output")
-                        : L.tr("result.show_selected_subtitle"),
-                    systemImage: "folder"
-                )
+                Label(L.tr("button.reveal_in_finder"), systemImage: "folder")
             }
             .buttonStyle(.borderedProminent)
             .disabled(revealTargetURL == nil)
@@ -559,9 +569,7 @@ struct PersistentActionBar: View {
     }
 
     private var setupTrailing: some View {
-        Button(model.translationSettings.isEnabled
-            ? L.tr("button.start_transcribe_translate")
-            : L.tr("button.start_transcription")) {
+        Button(model.taskPlan.startButtonTitle) {
             model.startTranscription()
         }
         .buttonStyle(.borderedProminent)
@@ -571,11 +579,11 @@ struct PersistentActionBar: View {
 
     private var setupAccessibilityValue: String {
         if model.isScanningMedia { return L.tr("media.scanning") }
-        if !model.mediaAdditionFeedback.isEmpty { return model.mediaAdditionFeedback }
         if let reason = model.startDisabledReason {
             return disabledReasonText(reason)
         }
-        return L.tr("bar.ready_files", model.inputFiles.count)
+        if !model.mediaAdditionFeedback.isEmpty { return model.mediaAdditionFeedback }
+        return model.taskPlan.readyStatusText
     }
 }
 

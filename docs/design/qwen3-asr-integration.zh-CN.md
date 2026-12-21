@@ -48,8 +48,8 @@ App 启动时和点击「扫描本地」时，扫描以下位置的 `.gguf` 文�
 本地 1.7B GGUF 经 `transcribe.cpp` 直接转写时，`timestamp_kind=none`，`segment`/`word` 时间戳不受支持；不能直接得到逐句时间轴。当前实现：
 
 1. 先沿用 Trans2 的音频准备流程，生成 16 kHz 单声道 16-bit PCM WAV。
-2. 用已安装的 Silero VAD 模型（`ggml-silero-v6.2.0.bin`）找出语音片段，默认参数：阈值 0.5、最短语音 250 ms、最短静音 100 ms、前后扩展 30 ms。
-3. 将相邻 VAD 片段合并成字幕级 cue：单个 cue 最长 **10 秒**、片段间隔不超过 **0.7 秒**；两侧加 **0.1 秒** padding，且不与下一 cue 重叠。
+2. 用已安装的 Silero VAD 模型（`ggml-silero-v6.2.0.bin`）找出语音片段。Qwen 使用「高级转写」里的 VAD 参数（默认阈值 0.5、最短语音 250 ms、最短静音 500 ms、前后扩展 200 ms），这些值会冻结进本次运行快照。
+3. 将相邻 VAD 片段合并成字幕级 cue：单个 cue 最长 **10 秒**；间隔不超过当前「最短静音时长」的片段会合并，cue 两侧按「语音前后扩展」加 padding，且不与下一 cue 重叠。
 4. 每个 cue 单独送入 Qwen3-ASR（同一模型、同一 session，避免逐段重新加载），用 cue 的起止时间生成 SRT。
 5. 同一个文本结果同时写出用户勾选的格式：SRT、TXT、VTT、JSON。
 
@@ -66,10 +66,10 @@ App 启动时和点击「扫描本地」时，扫描以下位置的 `.gguf` 文�
 
 ## 高级选项显示方式
 
-- 转写和翻译卡片的高级区都带一个小菜单：**自动收起 / 固定显示**。
-- 默认「自动收起」：点击标题展开。
-- 选择「固定显示」后，高级区始终展开；偏好会持久化。
-- 该设置是全局显示偏好，不改变任务参数本身。
+- 高级区只保留标题行的展开/收起，不再在每个卡片里重复放显示方式菜单。
+- **自动收起 / 固定显示** 是应用级显示偏好，统一放在「设置 → 通用 → 任务工作台」。
+- 选择「固定显示」后，转写和翻译的高级区都始终展开；偏好会持久化。
+- Qwen3-ASR 的 VAD 分段是 SRT 时间轴的必需步骤，因此「高级转写」始终提供阈值、最短语音、最短静音和前后扩展滑块；Whisper 则在开启 VAD 后显示同一组滑块。
 
 ## 代码结构
 
@@ -77,24 +77,25 @@ App 启动时和点击「扫描本地」时，扫描以下位置的 `.gguf` 文�
 - `Sources/Trans2/TranscriptionModelScanner.swift`：模型发现、metadata 检查、默认选择策略。
 - `Sources/Trans2/QwenTranscriptionService.swift`：VAD 分段、Qwen 逐段转写、SRT/TXT/VTT/JSON 写出、WAV 读取。
 - `Sources/Trans2/AppModel.swift`：模型选择、扫描、手动路径、引擎快照、开始阻塞条件、运行分支。
-- `Sources/Trans2/TaskWorkbenchView.swift`：转写模型选择器、手动路径输入、Qwen 状态和 VAD 说明。
+- `Sources/Trans2/TaskWorkbenchView.swift`：转写模型选择器、手动路径输入、Qwen 状态和 VAD 参数滑块。
 - `Package.swift`、`make-app.sh`、`Scripts/package-app.sh`：本地 Swift 包依赖、framework 打包、rpath 和签名。
 
 ## 验证
 
 - 本地模型：`~/Library/Application Support/com.henjicc.sayit/models/official.transcribe-qwen3-asr-1.7b/Qwen3-ASR-1.7B-Q5_K_M.gguf`。
 - App 启动后自动扫描到 Qwen3-ASR 1.7B 与 Whisper，默认选中 **Qwen3-ASR 1.7B**，没有默认选中 0.6B（本机也未安装 0.6B）。
-- 紧凑选择框已验证；「固定显示」高级区已实际截图验证。
+- 紧凑选择框已验证；Qwen 高级区的 VAD 滑块已实际截图验证。
 - 7.6 秒中文测试：App 内跑通，生成 `interview.srt` / `interview.txt`，转写正确。
 - 53.4 秒中文多句测试：App 内跑通，VAD 分成 **6 条 SRT cue**，时间轴连续且文本正确；结果页可正常预览。
-- 单元测试：`swift test --disable-sandbox` 通过 **275 个测试**；新增 cue 合并、SRT/VTT/JSON 写出、默认选择策略测试。
+- VAD 参数接入后的真实回归：4.6 秒中文语音经 Qwen3-ASR 1.7B 生成 1 条 SRT（`00:00:00,000 --> 00:00:04,569`），结果页正常。
+- 单元测试：`swift test --disable-sandbox` 通过 **289 个测试**；新增 cue 合并、VAD 参数映射、VAD 默认值恢复、SRT/VTT/JSON 写出、默认选择策略和任务计划测试。
 
 实际截图：[紧凑模型选择器](implementation/qwen-model-selector.png)、[固定显示高级区](implementation/advanced-fixed.png)、[Qwen SRT 结果](implementation/qwen-srt-result.png)。
 
 ## 当前限制
 
 - 1.7B Q5_K_M 是量化权重；本机没有 0.6B 权重，因此 0.6B 只做了代码路径和默认选择策略覆盖，没有做本机质量/速度实测。
-- VAD 分段参数目前固定为上述默认值，没有暴露到 UI；它适合当前 SRT 交付，但不是词级对齐。
+- VAD 分段参数已经暴露到「高级转写」并传入 Qwen 分段；它适合当前 SRT 交付，但仍不是词级对齐。
 - 长音频、重复语音和边界漏句仍需要真实语料评测；之前的 61 秒重复拼接样本里 1.7B 曾漏过一段重复内容，VAD 分段版本在 53.4 秒多句样本上结果正常。
 - Whisper 仍保留为回退；没有删除现有 Whisper 设置。
 - 只新增了本地模型，没有新增云端 ASR。

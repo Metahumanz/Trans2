@@ -6,6 +6,7 @@ import TransCore
 struct TaskSidebarView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.workbenchLayoutMode) private var layoutMode
+    @State private var isClearConfirmationPresented = false
 
     private var isLocked: Bool { model.isRunning || model.isScanningMedia }
 
@@ -19,7 +20,9 @@ struct TaskSidebarView: View {
                 queueList
             }
 
-            dropHint
+            if !model.inputFiles.isEmpty {
+                dropHint
+            }
             Divider()
             queueFooter
         }
@@ -28,6 +31,18 @@ struct TaskSidebarView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text(L.tr("queue.title")))
+        .confirmationDialog(
+            L.tr("alert.clear_queue_title"),
+            isPresented: $isClearConfirmationPresented,
+            titleVisibility: .visible
+        ) {
+            Button(L.tr("button.clear_list_confirm"), role: .destructive) {
+                model.clearInputFiles()
+            }
+            Button(L.tr("button.cancel"), role: .cancel) {}
+        } message: {
+            Text(L.tr("alert.clear_queue_message", model.inputFiles.count))
+        }
     }
 
     private var queueHeader: some View {
@@ -38,16 +53,18 @@ struct TaskSidebarView: View {
             Text(L.tr("label.file_count", model.inputFiles.count))
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Button {
-                model.chooseInputFiles()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .semibold))
+            if !model.inputFiles.isEmpty {
+                Button {
+                    model.chooseInputFiles()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.borderless)
+                .disabled(isLocked)
+                .help(L.tr("button.add_media"))
+                .accessibilityLabel(Text(L.tr("button.add_media")))
             }
-            .buttonStyle(.borderless)
-            .disabled(isLocked)
-            .help(L.tr("button.add_media"))
-            .accessibilityLabel(Text(L.tr("button.add_media")))
         }
         .padding(.horizontal, 16)
         .padding(.top, 16)
@@ -93,7 +110,7 @@ struct TaskSidebarView: View {
                     .truncationMode(.middle)
                 Text(url.deletingLastPathComponent().path)
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -195,14 +212,14 @@ struct TaskSidebarView: View {
                 Image(systemName: "lock.shield")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
-                Text(L.tr("privacy.local"))
+                Text(model.privacySummary)
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
             Spacer(minLength: 4)
             Button(L.tr("button.clear_list")) {
-                model.clearInputFiles()
+                isClearConfirmationPresented = true
             }
             .buttonStyle(.borderless)
             .font(.caption)
@@ -225,6 +242,7 @@ struct TaskSidebarView: View {
 /// adding behind another sheet.
 struct CompactQueueBar: View {
     @EnvironmentObject private var model: AppModel
+    @State private var isClearConfirmationPresented = false
 
     private var isLocked: Bool { model.isRunning || model.isScanningMedia }
 
@@ -246,14 +264,16 @@ struct CompactQueueBar: View {
                             compactFileChip(url)
                         }
                     }
-                    Button {
-                        model.chooseInputFiles()
-                    } label: {
-                        Label(L.tr("button.add_media"), systemImage: "plus")
-                            .font(.caption)
+                    if !model.inputFiles.isEmpty {
+                        Button {
+                            model.chooseInputFiles()
+                        } label: {
+                            Label(L.tr("button.add_media"), systemImage: "plus")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(isLocked)
                     }
-                    .buttonStyle(.borderless)
-                    .disabled(isLocked)
                 }
             }
 
@@ -263,7 +283,7 @@ struct CompactQueueBar: View {
                 .foregroundStyle(.secondary)
                 .fixedSize()
             Button {
-                model.clearInputFiles()
+                isClearConfirmationPresented = true
             } label: {
                 Image(systemName: "trash")
             }
@@ -278,6 +298,18 @@ struct CompactQueueBar: View {
         .overlay(alignment: .bottom) { Divider() }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text(L.tr("queue.title")))
+        .confirmationDialog(
+            L.tr("alert.clear_queue_title"),
+            isPresented: $isClearConfirmationPresented,
+            titleVisibility: .visible
+        ) {
+            Button(L.tr("button.clear_list_confirm"), role: .destructive) {
+                model.clearInputFiles()
+            }
+            Button(L.tr("button.cancel"), role: .cancel) {}
+        } message: {
+            Text(L.tr("alert.clear_queue_message", model.inputFiles.count))
+        }
     }
 
     private func compactFileChip(_ url: URL) -> some View {
@@ -290,6 +322,9 @@ struct CompactQueueBar: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: 170, alignment: .leading)
+            if let state = model.queueState(for: url) {
+                compactStateBadge(state)
+            }
             if !isLocked {
                 Button {
                     model.removeInputFile(url)
@@ -310,6 +345,31 @@ struct CompactQueueBar: View {
                 .fill(Color.primary.opacity(0.055))
         )
         .help(url.path)
+    }
+
+    @ViewBuilder
+    private func compactStateBadge(_ state: AppModel.QueueFileState) -> some View {
+        switch state {
+        case .working:
+            ProgressView()
+                .controlSize(.mini)
+                .accessibilityLabel(Text(L.tr("queue.state.working")))
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption2)
+                .foregroundStyle(Color(nsColor: .systemGreen))
+                .accessibilityLabel(Text(L.tr("queue.state.done")))
+        case .noSpeech:
+            Image(systemName: "waveform.badge.exclamationmark")
+                .font(.caption2)
+                .foregroundStyle(Color(nsColor: .systemOrange))
+                .accessibilityLabel(Text(L.tr("result.no_speech.badge")))
+        case .failed:
+            Image(systemName: "exclamationmark.octagon.fill")
+                .font(.caption2)
+                .foregroundStyle(Color(nsColor: .systemRed))
+                .accessibilityLabel(Text(L.tr("queue.state.failed")))
+        }
     }
 
     private func iconForExtension(_ pathExtension: String) -> String {

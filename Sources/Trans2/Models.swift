@@ -42,6 +42,13 @@ struct VADSettings: Codable, Equatable, Sendable {
         )
     }
 
+    var tuningIsDefault: Bool {
+        threshold == Self.default.threshold
+            && minSpeechDurationMs == Self.default.minSpeechDurationMs
+            && minSilenceDurationMs == Self.default.minSilenceDurationMs
+            && speechPadMs == Self.default.speechPadMs
+    }
+
     private static func validatedThreshold(_ value: Double) -> Double {
         value.isFinite ? min(max(value, 0), 1) : 0.5
     }
