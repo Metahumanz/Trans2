@@ -38,7 +38,7 @@ struct WindowSizeModeTests {
 
     @Test
     func minimumWindowStaysRegular() {
-        // 980 window - 320 queue - 1 divider = 659 workspace.
+        // A narrow 659 pt workspace must stay in the regular reading mode.
         #expect(WindowSizeMode.next(current: .regular, workspaceWidth: 659) == .regular)
     }
 

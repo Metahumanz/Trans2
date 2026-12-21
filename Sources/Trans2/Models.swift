@@ -183,6 +183,20 @@ enum AccelerationMode: String, CaseIterable, Hashable, Sendable {
     }
 }
 
+enum AdvancedOptionsDisplayMode: String, CaseIterable, Identifiable, Sendable {
+    case autoCollapse
+    case alwaysVisible
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .autoCollapse: return L.tr("advanced.display.auto_collapse")
+        case .alwaysVisible: return L.tr("advanced.display.always_visible")
+        }
+    }
+}
+
 enum TranscriptionStage: String, Sendable {
     case preparing
     case extractingAudio

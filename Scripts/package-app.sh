@@ -30,10 +30,18 @@ BIN="$BIN_DIR/Trans2"
 
 echo "==> Assembling .app"
 rm -rf "$DIST"
-mkdir -p "$MACOS" "$RESOURCES" "$RUNTIME/bin"
+mkdir -p "$DIST"
+touch "$DIST/.metadata_never_index"
+mkdir -p "$MACOS" "$RESOURCES" "$RUNTIME/bin" "$CONTENTS/Frameworks"
 
 cp "$BIN" "$MACOS/Trans2"
 chmod +x "$MACOS/Trans2"
+if [ -d "$BIN_DIR/CTranscribe.framework" ]; then
+  cp -R "$BIN_DIR/CTranscribe.framework" "$CONTENTS/Frameworks/"
+fi
+if ! otool -l "$MACOS/Trans2" | grep -Fq '@executable_path/../Frameworks'; then
+  install_name_tool -add_rpath '@executable_path/../Frameworks' "$MACOS/Trans2"
+fi
 
 shopt -s nullglob
 for bundle in "$BIN_DIR"/*.bundle; do
@@ -194,6 +202,9 @@ find "$RUNTIME/bin" -type f -name '*.dylib' -print0 | while IFS= read -r -d '' d
   codesign --force --sign - "$dylib"
 done
 codesign --force --sign - "$RUNTIME/bin/whisper-cli"
+if [ -d "$CONTENTS/Frameworks/CTranscribe.framework" ]; then
+  codesign --force --sign - "$CONTENTS/Frameworks/CTranscribe.framework"
+fi
 codesign --force --sign - "$MACOS/Trans2"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"

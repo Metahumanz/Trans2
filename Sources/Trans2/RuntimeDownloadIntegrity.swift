@@ -23,6 +23,7 @@ struct DownloadExpectation: Sendable {
     // GGML files start with 0x67676d6c ("ggml") serialized little-endian,
     // i.e. the ASCII bytes "lmgg".
     static let ggmlMagic = Data("lmgg".utf8)
+    static let ggufMagic = Data("GGUF".utf8)
 
     let minimumBytes: Int64
     let expectedDigest: String?

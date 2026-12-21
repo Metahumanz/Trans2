@@ -105,6 +105,52 @@ enum RuntimeInstaller {
         return destination.path
     }
 
+    /// Download one of the local Qwen3-ASR GGUF files into the Trans2 model
+    /// directory. The SHA-256 and GGUF magic are both verified before the file
+    /// is moved into place.
+    static func installQwenModel(
+        _ option: QwenModelDownloadOption,
+        baseURL: URL = HuggingFaceEndpoint.defaultBaseURL,
+        onEvent: (@Sendable (RuntimeInstallerEvent) async -> Void)? = nil
+    ) async throws -> String {
+        let modelsDirectory = PathResolver.applicationSupportRoot
+            .appending(path: "models", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        let digestSource = await fetchDigests(
+            baseURL: baseURL,
+            repository: option.repository,
+            onEvent: onEvent
+        )
+        let modelURL = HuggingFaceEndpoint.assetURL(
+            fileName: option.fileName,
+            baseURL: baseURL,
+            repository: option.repository
+        )
+        await emit(.status(L.tr("status.qwen_downloading", option.name)), to: onEvent)
+        await emit(.log(L.tr("log.runtime_download_source", modelURL.absoluteString)), to: onEvent)
+        let expectation = DownloadExpectation(
+            minimumBytes: option.expectedBytes,
+            expectedDigest: option.expectedDigest,
+            requiredMagicBytes: DownloadExpectation.ggufMagic
+        )
+        let downloadedURL = try await downloadVerified(
+            from: modelURL,
+            expectation: expectation,
+            digestSourceAvailable: digestSource.available,
+            onEvent: onEvent
+        )
+        let destination = modelsDirectory.appending(path: option.fileName)
+        do {
+            try Task.checkCancellation()
+            try replaceItem(at: destination, with: downloadedURL, executable: false)
+        } catch {
+            try? FileManager.default.removeItem(at: downloadedURL)
+            throw error
+        }
+        await emit(.log(L.tr("log.runtime_download_install", destination.path)), to: onEvent)
+        return destination.path
+    }
+
     private static func installModelAssets(
         baseURL: URL,
         onEvent: (@Sendable (RuntimeInstallerEvent) async -> Void)? = nil

@@ -1,29 +1,37 @@
 import SwiftUI
 import TransCore
 
-/// P0.2 window skeleton: a fixed-width task rail on the left (queue + the
-/// settings that shape the next run), a state-driven
-/// main workspace on the right, and a persistent 80 pt action bar at the
-/// bottom. Toolbar carries add-media / history / settings; logs, history, and
-/// outputs open as sheets on demand.
+/// Window skeleton: a queue rail on the left (or a compact file strip on
+/// narrow windows), a state-driven main workspace, an optional task preview
+/// on wide windows, and a persistent action bar at the bottom. Task settings
+/// live in the workspace; the toolbar gear only opens app-level settings.
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
     /// nil until the first valid workspace measurement; the UI renders
     /// regular until then. Only a changed class writes state.
     @State private var windowSizeMode: WindowSizeMode?
+    @State private var layoutMode: WorkbenchLayoutMode?
 
     var body: some View {
         MainWindowContent(
             model: model,
             mode: windowSizeMode ?? .regular,
+            layoutMode: layoutMode ?? .regular,
             onWorkspaceSizeChange: { size in
                 let next = WindowSizeMode.next(current: windowSizeMode, workspaceWidth: size.width)
                 if next != windowSizeMode {
                     windowSizeMode = next
                 }
+            },
+            onWindowSizeChange: { size in
+                let next = WorkbenchLayoutMode.next(current: layoutMode, windowWidth: size.width)
+                if next != layoutMode {
+                    layoutMode = next
+                }
             }
         )
         .environment(\.windowSizeMode, windowSizeMode ?? .regular)
+        .environment(\.workbenchLayoutMode, layoutMode ?? .regular)
     }
 }
 
@@ -35,7 +43,9 @@ struct ContentView: View {
 struct MainWindowContent: View {
     @ObservedObject var model: AppModel
     let mode: WindowSizeMode
+    let layoutMode: WorkbenchLayoutMode
     let onWorkspaceSizeChange: (CGSize) -> Void
+    let onWindowSizeChange: (CGSize) -> Void
 
     @State private var isDropTargeted = false
     @State private var presentedSheet: PresentedSheet?
@@ -59,9 +69,14 @@ struct MainWindowContent: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if layoutMode == .compact {
+                CompactQueueBar()
+            }
             HStack(spacing: 0) {
-                TaskSidebarView(openSettings: { presentedSheet = .settings($0) })
-                Divider()
+                if layoutMode.showsQueueRail {
+                    TaskSidebarView()
+                    Divider()
+                }
                 mainWorkspace
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .onGeometryChange(for: CGSize.self, of: { $0.size }) {
@@ -75,6 +90,10 @@ struct MainWindowContent: View {
                                 .strokeBorder(Color.accentColor, lineWidth: 2)
                         }
                     }
+                if showsTaskPreview {
+                    Divider()
+                    TaskPreviewSidebar()
+                }
             }
             PersistentActionBar(
                 openLogs: { presentedSheet = .logs }
@@ -82,8 +101,12 @@ struct MainWindowContent: View {
         }
         .id(model.appLanguage)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGSize.self, of: { $0.size }) {
+            onWindowSizeChange($0)
+        }
         .toolbar { toolbarContent }
         .environment(\.windowSizeMode, mode)
+        .environment(\.workbenchLayoutMode, layoutMode)
         .sheet(item: $presentedSheet) { sheet in
             presentedSheetView(sheet)
         }
@@ -119,6 +142,12 @@ struct MainWindowContent: View {
         }
     }
 
+    private var showsTaskPreview: Bool {
+        guard layoutMode.showsPreviewSidebar else { return false }
+        if case .setup = model.mainContentState { return true }
+        return false
+    }
+
     // MARK: workspace switch
 
     @ViewBuilder private var mainWorkspace: some View {
@@ -134,7 +163,10 @@ struct MainWindowContent: View {
                 openAllOutputs: { presentedSheet = .allOutputs }
             )
         case let .setup(readiness):
-            SetupWorkspaceView(readiness: readiness)
+            SetupWorkspaceView(
+                readiness: readiness,
+                openSettings: { presentedSheet = .settings($0) }
+            )
         }
     }
 

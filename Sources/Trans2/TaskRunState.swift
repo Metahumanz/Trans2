@@ -241,6 +241,8 @@ struct AppConfigurationSnapshot: Equatable {
     let sourceLanguage: String
     let translatesToEnglish: Bool
     let usesTextContext: Bool
+    let transcriptionEngine: TranscriptionEngine
+    let qwenModelPath: String
     let vadSettings: VADSettings
     let translation: TranslationSettings
     let translationProvider: Provider?

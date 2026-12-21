@@ -14,12 +14,16 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-testing", from: "0.11.0"),
+        .package(path: "Vendor/TranscribeCpp"),
     ],
     targets: [
         .target(name: "TransCore"),
         .executableTarget(
             name: "Trans2",
-            dependencies: ["TransCore"],
+            dependencies: [
+                "TransCore",
+                .product(name: "TranscribeCpp", package: "TranscribeCpp"),
+            ],
             resources: [
                 .process("Resources"),
             ]

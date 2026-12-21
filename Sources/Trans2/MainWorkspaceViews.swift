@@ -8,7 +8,6 @@ import TransCore
 // docs/ui-visual-spec.zh-CN.md and docs/design/whispermac-ui-prototype.html.
 
 enum TaskWorkspaceMetrics {
-    static let queueWidth: CGFloat = 320
     static let workspaceDividerWidth: CGFloat = 1
     // Width-class thresholds measured on the workspace (window content width
     // minus queue and divider). The 40 pt gap between them is hysteresis:
@@ -172,258 +171,11 @@ private extension View {
 // MARK: - Setup workspace (empty queue / ready form)
 
 struct SetupWorkspaceView: View {
-    @EnvironmentObject private var model: AppModel
-    @Environment(\.windowSizeMode) private var windowSizeMode
     let readiness: SetupReadiness
-
-    private var missingBlockers: Set<RuntimeComponent> {
-        if case let .missingRuntime(blockers) = readiness {
-            return blockers
-        }
-        return []
-    }
+    let openSettings: (SettingsTab) -> Void
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: TaskWorkspaceMetrics.sectionSpacing) {
-                titleBlock
-
-                switch readiness {
-                case .emptyQueue:
-                    dropInvite
-                    workflowSteps
-                case let .missingRuntime(blockers):
-                    if model.inputFiles.isEmpty {
-                        if blockers.contains(.whisperCLI) {
-                            MissingCLIPanel(isPrimary: true)
-                        }
-                        if blockers.contains(.model) {
-                            MissingModelPanel(isPrimary: !blockers.contains(.whisperCLI))
-                        }
-                    } else {
-                        taskOverview
-                    }
-                case let .missingVADModel(path):
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(L.tr("vad.model_missing", path))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                        Button(L.tr("vad.download")) { model.downloadVADModel() }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(!model.canDownloadRuntimeAssets)
-                    }
-                    taskOverview
-                case .ready:
-                    taskOverview
-                }
-            }
-            .padding(.top, TaskWorkspaceMetrics.contentTopPadding)
-            .padding(.horizontal, TaskWorkspaceMetrics.contentHorizontalPadding)
-            .padding(.bottom, 24)
-            .readingColumn(windowSizeMode)
-        }
-    }
-
-    private var titleBlock: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(model.translationSettings.isEnabled
-                ? L.tr("empty.title.translate")
-                : L.tr("empty.title"))
-                .font(.system(size: UITypographyScale.scaled(22), weight: .semibold))
-            Text(L.tr("empty.subtitle"))
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var dropInvite: some View {
-        VStack(spacing: 8) {
-            if model.isScanningMedia {
-                ProgressView()
-                Text(model.mediaAdditionFeedback)
-                    .foregroundStyle(.secondary)
-            } else {
-                Image(systemName: "arrow.up.doc")
-                    .font(.system(size: UITypographyScale.scaled(40)))
-                    .foregroundStyle(.secondary)
-                Text(L.tr("empty.drop.title"))
-                    .font(.system(size: UITypographyScale.scaled(20), weight: .medium))
-                Text(L.tr("empty.drop.detail"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button {
-                    model.chooseInputFiles()
-                } label: {
-                    Label(L.tr("button.add_media"), systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-                .padding(.top, 8)
-                if !model.mediaAdditionFeedback.isEmpty {
-                    Text(model.mediaAdditionFeedback)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: 220)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color.primary.opacity(0.02))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [5]))
-                .foregroundStyle(Color(nsColor: .separatorColor))
-        )
-        .padding(.vertical, 4)
-    }
-
-    private var workflowSteps: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(title: L.tr("workflow.title"))
-            HStack(alignment: .top, spacing: 18) {
-                workflowStep(
-                    number: "1",
-                    title: L.tr("workflow.step1.title"),
-                    detail: L.tr("workflow.step1.detail")
-                )
-                workflowStep(
-                    number: "2",
-                    title: L.tr("workflow.step2.title"),
-                    detail: L.tr("workflow.step2.detail")
-                )
-                workflowStep(
-                    number: "3",
-                    title: L.tr("workflow.step3.title"),
-                    detail: L.tr("workflow.step3.detail")
-                )
-            }
-        }
-    }
-
-    private func workflowStep(number: String, title: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Text(number)
-                    .font(.caption2.bold())
-                    .foregroundStyle(Color.accentColor)
-                    .frame(width: 18, height: 18)
-                    .background(Circle().fill(Color.accentColor.opacity(0.14)))
-                Text(title)
-                    .font(.system(size: UITypographyScale.scaled(13), weight: .medium))
-            }
-            Text(detail)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var taskOverview: some View {
-        let outputs = model.expectedOutputFiles
-        return VStack(alignment: .leading, spacing: TaskWorkspaceMetrics.sectionSpacing) {
-            taskSummary
-            if !outputs.isEmpty {
-                expectedOutputsSection(outputs)
-            }
-        }
-    }
-
-    private var taskSummary: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(title: L.tr("summary.title"))
-
-            VStack(alignment: .leading, spacing: 9) {
-                summaryRow(
-                    L.tr("summary.files"),
-                    L.tr(
-                        "summary.files_detail",
-                        model.inputFiles.count,
-                        model.inputMediaFiles.count,
-                        model.inputSubtitleFiles.count
-                    )
-                )
-                summaryRow(L.tr("summary.pipeline"), pipelineText)
-                summaryRow(L.tr("summary.translation"), model.translationSummary)
-                summaryRow(
-                    L.tr("summary.output"),
-                    outputLocationDisplayText(model.outputDirectoryPath)
-                )
-                summaryRow(L.tr("summary.formats"), formatsSummaryText(model.outputFormats))
-                if !model.translationSettings.isEnabled, !model.inputSubtitleFiles.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "info.circle")
-                        Text(L.tr("summary.subtitles_skipped", model.inputSubtitleFiles.count))
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(Color(nsColor: .systemOrange))
-                }
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(Color.primary.opacity(0.03))
-            )
-        }
-    }
-
-    private func expectedOutputsSection(_ outputs: [URL]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionHeader(title: L.tr("summary.outputs.title"))
-
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(Array(outputs.prefix(5)), id: \.self) { output in
-                    HStack(spacing: 8) {
-                        Image(systemName: "doc.text")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(output.lastPathComponent)
-                            .help(output.path)
-                            .font(.system(size: UITypographyScale.scaled(13), design: .monospaced))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer(minLength: 0)
-                    }
-                }
-                if outputs.count > 5 {
-                    Text(L.tr("summary.outputs.more", outputs.count - 5))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(Color.primary.opacity(0.02))
-            )
-
-            Text(L.tr("summary.outputs.location", outputLocationDisplayText(model.outputDirectoryPath)))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var pipelineText: String {
-        if model.translationSettings.isEnabled {
-            return L.tr("summary.pipeline.translate", model.translationSettings.targetLanguage.displayName)
-        }
-        return L.tr("summary.pipeline.transcribe")
-    }
-
-    private func summaryRow(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 64, alignment: .leading)
-            Text(value)
-                .font(.system(size: UITypographyScale.scaled(13)))
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
+        TaskWorkbenchView(readiness: readiness, openSettings: openSettings)
     }
 }
 
@@ -959,17 +711,27 @@ struct RunWorkspaceView: View {
             VStack(alignment: .leading, spacing: 8) {
                 snapshotRow(L.tr("label.output_directory"), outputLocationDisplayText(snapshot.outputDirectoryPath))
                 snapshotRow(L.tr("label.audio_language"), languageDisplayName(forCode: snapshot.sourceLanguage))
-                snapshotRow(
-                    L.tr("toggle.translate_to_english"),
-                    snapshot.translatesToEnglish ? L.tr("common.on") : L.tr("common.off")
-                )
+                if snapshot.transcriptionEngine == .whisper {
+                    snapshotRow(
+                        L.tr("toggle.translate_to_english"),
+                        snapshot.translatesToEnglish ? L.tr("common.on") : L.tr("common.off")
+                    )
+                }
                 snapshotRow(L.tr("settings.section.translation"), translationSnapshotSummary(snapshot))
-                snapshotRow(
-                    L.tr("label.acceleration_mode"),
-                    effectiveAccelerationText(snapshot)
-                )
-                snapshotRow(L.tr("text_context.title"), snapshot.usesTextContext ? L.tr("common.on") : L.tr("common.off"))
-                snapshotRow(L.tr("vad.title"), vadSummary(snapshot.vadSettings))
+                if snapshot.transcriptionEngine == .qwen3ASR {
+                    snapshotRow(
+                        L.tr("workbench.model_selector.title"),
+                        URL(fileURLWithPath: snapshot.qwenModelPath).lastPathComponent
+                    )
+                    snapshotRow(L.tr("vad.title"), L.tr("workbench.qwen_vad_badge"))
+                } else {
+                    snapshotRow(
+                        L.tr("label.acceleration_mode"),
+                        effectiveAccelerationText(snapshot)
+                    )
+                    snapshotRow(L.tr("text_context.title"), snapshot.usesTextContext ? L.tr("common.on") : L.tr("common.off"))
+                    snapshotRow(L.tr("vad.title"), vadSummary(snapshot.vadSettings))
+                }
             }
             .padding(.top, 8)
         } label: {
