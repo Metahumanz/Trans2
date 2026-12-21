@@ -1,5 +1,30 @@
 # 更新日志
 
+## Trans2 v0.7.0
+
+_2026-12-21_
+
+### 新增
+
+- 接入本地 Qwen3-ASR 1.7B / 0.6B GGUF（transcribe.cpp + Metal）：自动扫描本地模型，默认优先 1.7B；支持手动输入路径、下载模型和 Whisper 回退。
+- Qwen3-ASR 使用 Silero VAD 分段生成 SRT 时间轴，支持 SRT、TXT、VTT、JSON 输出，不额外依赖对齐器。
+- 重排任务工作台：任务队列只留左栏，转写、字幕翻译和输出回到主工作区；宽屏时输出设置与任务预览放在右栏，常规和紧凑宽度自适应。
+- 转写模型改为紧凑选择框；没有模型时可以直接下载 1.7B，选择框菜单也提供 1.7B / 0.6B 下载入口。
+- 高级设置支持「自动收起 / 固定显示」，偏好会持久化。
+
+### 修复
+
+- 修复宽屏下翻译卡与输出卡高度不一致、翻译需要滚动而输出不需要的问题。
+- 清理开发构建与打包产物造成的多个同名 Trans2.app，避免 Spotlight / LaunchServices 重复显示。
+
+### 维护
+
+- 测试扩展到 275 项，新增 Qwen3-ASR 分段、SRT/VTT/JSON 输出和默认模型选择策略测试。
+- 引入 transcribe.cpp Swift bindings 与 macOS xcframework，更新运行时打包、签名和第三方声明。
+- 开发构建改为独立的 `Trans2 Dev.app` 和 bundle id；`dist/` 不再进入 Spotlight 索引。
+
+**完整变更**：[v0.6.0...v0.7.0](https://github.com/Metahumanz/Trans2/compare/v0.6.0...v0.7.0)
+
 ## Trans2 v0.6.0
 
 _2026-12-12_
