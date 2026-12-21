@@ -16,11 +16,26 @@ struct TaskWorkbenchView: View {
         return model.inputFiles.isEmpty
     }
 
+    private var showsTranscriptionCard: Bool {
+        model.inputFiles.isEmpty || model.taskPlan.mediaInputCount > 0
+    }
+
     private var headerSubtitle: String {
         if layoutMode == .compact {
             return L.tr("workbench.compact_summary", model.inputFiles.count, model.expectedOutputFiles.count)
         }
-        return L.tr("workbench.subtitle")
+        switch model.taskPlan.kind {
+        case .translateOnly:
+            return L.tr("workbench.subtitle.translate_only")
+        case .transcribeOnly:
+            return L.tr("workbench.subtitle.transcribe_only")
+        case .transcribeAndTranslate:
+            return L.tr("workbench.subtitle")
+        case .nothing:
+            return model.inputFiles.isEmpty
+                ? L.tr("workbench.subtitle.empty")
+                : L.tr("workbench.subtitle.nothing")
+        }
     }
 
     private var lowerCardColumns: [GridItem] {
@@ -34,6 +49,9 @@ struct TaskWorkbenchView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 header
+                if model.taskPlan.skippedSubtitleCount > 0 {
+                    skippedSubtitlesBanner
+                }
                 if layoutMode == .wide {
                     // Wide layout: transcription and translation share the
                     // reading column; output settings live in the right rail
@@ -43,7 +61,9 @@ struct TaskWorkbenchView: View {
                         dropInvite
                     }
                     VStack(alignment: .leading, spacing: 14) {
-                        TranscriptionTaskCard()
+                        if showsTranscriptionCard {
+                            TranscriptionTaskCard()
+                        }
                         TranslationTaskCard(openSettings: openSettings)
                     }
                 } else {
@@ -53,7 +73,9 @@ struct TaskWorkbenchView: View {
                     if isEmptyQueue {
                         dropInvite
                     }
-                    TranscriptionTaskCard()
+                    if showsTranscriptionCard {
+                        TranscriptionTaskCard()
+                    }
                     LazyVGrid(columns: lowerCardColumns, alignment: .leading, spacing: 14) {
                         TranslationTaskCard(openSettings: openSettings)
                             .frame(maxHeight: .infinity, alignment: .top)
@@ -81,7 +103,7 @@ struct TaskWorkbenchView: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(Color.accentColor)
                 }
-                Text(L.tr("workbench.title"))
+                Text(model.taskPlan.title)
                     .font(.system(size: UITypographyScale.scaled(26), weight: .semibold))
                     .tracking(-0.3)
                 Text(headerSubtitle)
@@ -90,7 +112,7 @@ struct TaskWorkbenchView: View {
             }
             Spacer(minLength: 12)
             if layoutMode != .compact {
-                Label(L.tr("workbench.local_badge"), systemImage: "lock.shield")
+                Label(model.privacyBadgeText, systemImage: model.privacyBadgeSystemImage)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 10)
@@ -101,6 +123,7 @@ struct TaskWorkbenchView: View {
                             .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65))
                     )
                     .fixedSize()
+                    .help(model.privacySummary)
             }
         }
     }
@@ -145,6 +168,32 @@ struct TaskWorkbenchView: View {
             RoundedRectangle(cornerRadius: 11)
                 .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [5]))
                 .foregroundStyle(Color(nsColor: .separatorColor))
+        )
+    }
+
+    private var skippedSubtitlesBanner: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Label(
+                L.tr("summary.subtitles_skipped", model.taskPlan.skippedSubtitleCount),
+                systemImage: "exclamationmark.triangle.fill"
+            )
+            .font(.caption)
+            .foregroundStyle(Color(nsColor: .systemOrange))
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button(L.tr("workbench.enable_translation")) {
+                model.translationSettings.isEnabled = true
+            }
+            .controlSize(.small)
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 9)
+                .fill(Color(nsColor: .systemOrange).opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9)
+                .strokeBorder(Color(nsColor: .systemOrange).opacity(0.25))
         )
     }
 }
@@ -243,10 +292,13 @@ private struct TranscriptionTaskCard: View {
             ) {
                 Group {
                     if model.selectedTranscriptionEngine == .qwen3ASR {
-                        Text(L.tr("workbench.qwen_advanced_note"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(L.tr("workbench.qwen_advanced_note"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            vadAdvancedControls
+                        }
                     } else {
                         advancedControls
                     }
@@ -277,7 +329,7 @@ private struct TranscriptionTaskCard: View {
                     Image(systemName: "doc")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Text(selected.path)
+                    Text(URL(fileURLWithPath: selected.path).lastPathComponent)
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -519,10 +571,6 @@ private struct TranscriptionTaskCard: View {
             RoundedRectangle(cornerRadius: 9)
                 .fill(Color.primary.opacity(0.03))
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.5))
-        )
     }
 
     private var runtimeNotice: some View {
@@ -587,10 +635,6 @@ private struct TranscriptionTaskCard: View {
             RoundedRectangle(cornerRadius: 9)
                 .fill(Color.primary.opacity(0.03))
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.5))
-        )
     }
 
     private var vadStatusRow: some View {
@@ -617,36 +661,7 @@ private struct TranscriptionTaskCard: View {
     private var advancedControls: some View {
         VStack(alignment: .leading, spacing: 12) {
             if model.vadSettings.isEnabled {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(L.tr("vad.advanced"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    vadDurationSlider(
-                        title: L.tr("vad.threshold"),
-                        value: thresholdBinding,
-                        range: 0...1,
-                        step: 0.05,
-                        display: String(format: "%.2f", model.vadSettings.threshold)
-                    )
-                    vadDurationSlider(
-                        title: L.tr("vad.min_speech"),
-                        value: $model.vadSettings.minSpeechDurationMs,
-                        range: 0...2_000,
-                        step: 50
-                    )
-                    vadDurationSlider(
-                        title: L.tr("vad.min_silence"),
-                        value: $model.vadSettings.minSilenceDurationMs,
-                        range: 0...2_000,
-                        step: 50
-                    )
-                    vadDurationSlider(
-                        title: L.tr("vad.speech_pad"),
-                        value: $model.vadSettings.speechPadMs,
-                        range: 0...1_000,
-                        step: 25
-                    )
-                }
+                vadAdvancedControls
                 Divider()
             }
 
@@ -681,6 +696,59 @@ private struct TranscriptionTaskCard: View {
                         ? AnyShapeStyle(.secondary)
                         : AnyShapeStyle(Color(nsColor: .systemOrange)))
                     .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// Shared by Whisper (when VAD is enabled) and Qwen3-ASR (where VAD is
+    /// mandatory for SRT timestamps). The values are frozen into the run
+    /// snapshot and now reach both transcription engines.
+    private var vadAdvancedControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 260), spacing: 16, alignment: .top)],
+                alignment: .leading,
+                spacing: 12
+            ) {
+                vadDurationSlider(
+                    title: L.tr("vad.threshold"),
+                    value: thresholdBinding,
+                    range: 0...1,
+                    step: 0.05,
+                    display: String(format: "%.2f", model.vadSettings.threshold)
+                )
+                vadDurationSlider(
+                    title: L.tr("vad.min_speech"),
+                    value: $model.vadSettings.minSpeechDurationMs,
+                    range: 0...2_000,
+                    step: 50
+                )
+                vadDurationSlider(
+                    title: L.tr("vad.min_silence"),
+                    value: $model.vadSettings.minSilenceDurationMs,
+                    range: 0...2_000,
+                    step: 50
+                )
+                vadDurationSlider(
+                    title: L.tr("vad.speech_pad"),
+                    value: $model.vadSettings.speechPadMs,
+                    range: 0...1_000,
+                    step: 25
+                )
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(L.tr("vad.shared_note"))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button(L.tr("vad.reset_defaults")) {
+                    model.resetVADTuningDefaults()
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+                .disabled(model.vadSettings.tuningIsDefault)
             }
         }
     }
@@ -749,7 +817,11 @@ private struct TranslationTaskCard: View {
             WorkbenchCardHeader(
                 icon: "character.book.closed",
                 title: L.tr("settings.section.translation"),
-                subtitle: L.tr("workbench.translate.subtitle")
+                subtitle: L.tr(
+                    model.taskPlan.mediaInputCount == 0 && model.taskPlan.subtitleInputCount > 0
+                        ? "workbench.translate.subtitle_subtitle_only"
+                        : "workbench.translate.subtitle"
+                )
             ) {
                 Toggle("", isOn: $model.translationSettings.isEnabled)
                     .labelsHidden()
@@ -773,29 +845,13 @@ private struct TranslationTaskCard: View {
 
     private var enabledContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            LazyVGrid(columns: pairColumns, alignment: .leading, spacing: 12) {
-                WorkbenchField(L.tr("translation.target_language")) {
-                    Picker("", selection: $model.translationSettings.targetLanguage) {
-                        ForEach(Language.allCases, id: \.self) { language in
-                            Text(language.displayName).tag(language)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            if model.taskPlan.showsTranslationTiming {
+                LazyVGrid(columns: pairColumns, alignment: .leading, spacing: 12) {
+                    targetLanguageField
+                    timingField
                 }
-
-                WorkbenchField(L.tr("translation.timing")) {
-                    Picker("", selection: $model.translationSettings.timing) {
-                        ForEach(TranslationTiming.allCases) { timing in
-                            Text(timing.title).tag(timing)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .help(model.translationSettings.timing.detail)
-                }
+            } else {
+                targetLanguageField
             }
 
             LazyVGrid(columns: serviceColumns, alignment: .leading, spacing: 12) {
@@ -844,17 +900,18 @@ private struct TranslationTaskCard: View {
             if model.translationSettings.backend == .api {
                 Text(model.translationModelName.isEmpty
                     ? L.tr("translation.model.none")
-                    : model.translationModelName)
+                    : L.tr("translation.model.value", model.translationModelName))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
 
-            if !translationProviderReady {
-                Label(L.tr("sidebar.translation.not_ready"), systemImage: "exclamationmark.triangle.fill")
+            if let readinessMessage = translationReadinessMessage {
+                Label(readinessMessage, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(Color(nsColor: .systemOrange))
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             WorkbenchAdvancedSection(
@@ -862,6 +919,45 @@ private struct TranslationTaskCard: View {
                 summary: L.tr("workbench.translate_advanced_note")
             ) {
                 advancedControls
+            }
+        }
+    }
+
+    private var targetLanguageField: some View {
+        WorkbenchField(L.tr("translation.target_language")) {
+            Picker("", selection: $model.translationSettings.targetLanguage) {
+                ForEach(Language.allCases, id: \.self) { language in
+                    Text(language.displayName).tag(language)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var timingField: some View {
+        WorkbenchField(L.tr("translation.timing")) {
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("", selection: $model.translationSettings.timing) {
+                    ForEach(TranslationTiming.allCases) { timing in
+                        Text(timing.title).tag(timing)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(model.translationSettings.timing.detail)
+                Text(model.translationSettings.timing.detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if model.taskPlan.showsSingleMediaTimingNote {
+                    Text(L.tr("translation.timing.single_media_note"))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -952,12 +1048,21 @@ private struct TranslationTaskCard: View {
         )
     }
 
-    private var translationProviderReady: Bool {
+    private var translationReadinessMessage: String? {
         switch model.translationSettings.backend {
         case .ollama:
-            return !model.translationModelName.isEmpty
+            return model.translationModelName.isEmpty ? L.tr("translation.error.missing_model") : nil
         case .api:
-            return model.activeProvider != nil && !model.translationModelName.isEmpty
+            guard let provider = model.activeProvider else {
+                return L.tr("translation.error.no_provider")
+            }
+            if provider.requiresKey, !model.activeProviderHasKey {
+                return L.tr("translation.error.missing_key", provider.name)
+            }
+            if model.translationModelName.isEmpty {
+                return L.tr("translation.error.missing_model")
+            }
+            return nil
         }
     }
 
@@ -1003,22 +1108,33 @@ private struct OutputTaskCard: View {
                     .fixedSize()
             }
 
-            WorkbenchField(L.tr("label.export_formats")) {
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 88), spacing: 8, alignment: .leading)],
-                    alignment: .leading,
-                    spacing: 8
-                ) {
-                    ForEach(OutputFormat.allCases, id: \.self) { format in
-                        formatChip(format)
+            if isSubtitleOnlyQueue {
+                WorkbenchField(L.tr("label.export_formats")) {
+                    Text(model.translationSettings.isEnabled
+                        ? L.tr("options.formats.translation_only")
+                        : L.tr("workbench.pipeline.subtitles_skipped", model.taskPlan.skippedSubtitleCount))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                WorkbenchField(L.tr("label.export_formats")) {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 88), spacing: 8, alignment: .leading)],
+                        alignment: .leading,
+                        spacing: 8
+                    ) {
+                        ForEach(OutputFormat.allCases, id: \.self) { format in
+                            formatChip(format)
+                        }
                     }
                 }
-            }
 
-            if !compact {
-                Text(L.tr("options.formats.hint"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if !compact {
+                    Text(L.tr("options.formats.hint"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             WorkbenchField(L.tr("label.output_directory")) {
@@ -1067,6 +1183,7 @@ private struct OutputTaskCard: View {
                     .controlSize(.small)
                     .help(L.tr("settings.output.open"))
                     .accessibilityLabel(Text(L.tr("settings.output.open")))
+                    .disabled(model.inputFiles.isEmpty)
                 }
             }
 
@@ -1081,9 +1198,17 @@ private struct OutputTaskCard: View {
         .disabled(model.isBusy)
     }
 
+    private var isSubtitleOnlyQueue: Bool {
+        !model.inputFiles.isEmpty && model.taskPlan.mediaInputCount == 0
+    }
+
     private func formatChip(_ format: OutputFormat) -> some View {
-        let selected = model.outputFormats.contains(format)
-        let isLastSelected = selected && model.outputFormats.count == 1
+        let srtRequired = format == .srt && model.translationSettings.isEnabled
+        let effectiveFormats = model.translationSettings.isEnabled
+            ? model.outputFormats.union([.srt])
+            : model.outputFormats
+        let selected = effectiveFormats.contains(format)
+        let isLastSelected = selected && effectiveFormats.count == 1 && !srtRequired
         return Button {
             model.setFormat(format, enabled: !selected)
         } label: {
@@ -1092,6 +1217,10 @@ private struct OutputTaskCard: View {
                     .font(.caption2)
                 Text(format.rawValue.uppercased())
                     .font(.system(.caption, design: .monospaced).weight(.medium))
+                if srtRequired {
+                    Text("· \(L.tr("common.required"))")
+                        .font(.caption2)
+                }
                 Spacer(minLength: 0)
             }
             .foregroundStyle(selected ? Color.accentColor : Color.secondary)
@@ -1112,8 +1241,12 @@ private struct OutputTaskCard: View {
             )
         }
         .buttonStyle(.plain)
-        .disabled(model.isBusy || isLastSelected)
-        .help(isLastSelected ? L.tr("options.formats.hint") : L.tr("toggle.export_\(format.rawValue)"))
+        .disabled(model.isBusy || isLastSelected || srtRequired)
+        .help(srtRequired
+            ? L.tr("options.formats.srt_required")
+            : isLastSelected
+                ? L.tr("options.formats.hint")
+                : L.tr("toggle.export_\(format.rawValue)"))
         .accessibilityLabel(Text(L.tr("toggle.export_\(format.rawValue)")))
         .accessibilityValue(Text(selected ? L.tr("common.on") : L.tr("common.off")))
     }
@@ -1127,27 +1260,30 @@ struct TaskPreviewSidebar: View {
     private var outputs: [URL] { model.expectedOutputFiles }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(L.tr("workbench.task_preview"))
-                .font(.system(size: UITypographyScale.scaled(14), weight: .semibold))
-                .padding(.bottom, 14)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(L.tr("workbench.task_preview"))
+                    .font(.system(size: UITypographyScale.scaled(14), weight: .semibold))
+                    .padding(.bottom, 14)
 
-            Divider()
+                Divider()
 
-            previewInputs
-            Divider()
-            previewPipeline
-            Divider()
-            OutputTaskCard(compact: true)
-                .padding(.vertical, 12)
-            previewOutputs
+                previewInputs
+                Divider()
+                previewPipeline
+                Divider()
+                OutputTaskCard(compact: true)
+                    .padding(.vertical, 12)
+                previewOutputs
 
-            Spacer(minLength: 14)
-            privacyBox
+                privacyBox
+                    .padding(.top, 14)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 20)
+            .padding(.bottom, 16)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 20)
-        .padding(.bottom, 16)
         .frame(width: 288)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -1175,7 +1311,7 @@ struct TaskPreviewSidebar: View {
     private var previewPipeline: some View {
         VStack(alignment: .leading, spacing: 6) {
             previewLabel(L.tr("workbench.plan.pipeline"))
-            Text(workbenchPipelineText(for: model))
+            Text(model.taskPlan.pipelineSummary)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1216,8 +1352,8 @@ struct TaskPreviewSidebar: View {
 
     private func previewLabel(_ title: String) -> some View {
         Text(title)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(.tertiary)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
     }
 
     private var privacyBox: some View {
@@ -1226,7 +1362,7 @@ struct TaskPreviewSidebar: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Text(L.tr("settings.privacy_note"))
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -1234,10 +1370,6 @@ struct TaskPreviewSidebar: View {
         .background(
             RoundedRectangle(cornerRadius: 8)
                 .fill(Color.primary.opacity(0.025))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.55))
         )
     }
 }
@@ -1257,7 +1389,7 @@ private struct TaskPlanStrip: View {
                 )
             )
             Divider().frame(height: 30)
-            planCell(label: L.tr("workbench.plan.pipeline"), value: workbenchPipelineText(for: model))
+            planCell(label: L.tr("workbench.plan.pipeline"), value: model.taskPlan.pipelineSummary)
             Divider().frame(height: 30)
             planCell(
                 label: L.tr("workbench.plan.outputs"),
@@ -1284,10 +1416,10 @@ private struct TaskPlanStrip: View {
         VStack(alignment: .leading, spacing: 3) {
             Text(label)
                 .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
             Text(value)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.primary.opacity(0.82))
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .help(value)
@@ -1348,17 +1480,6 @@ private struct WorkbenchAdvancedSection<Content: View>: View {
                     }
                     .buttonStyle(.plain)
                 }
-
-                Picker("", selection: $model.advancedOptionsDisplayMode) {
-                    ForEach(AdvancedOptionsDisplayMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .controlSize(.small)
-                .fixedSize()
-                .help(L.tr("advanced.display.mode_label"))
             }
             .font(.callout)
 
@@ -1443,12 +1564,4 @@ private extension View {
                     .strokeBorder(Color(nsColor: .separatorColor).opacity(0.55))
             )
     }
-}
-
-@MainActor
-private func workbenchPipelineText(for model: AppModel) -> String {
-    if model.translationSettings.isEnabled {
-        return L.tr("summary.pipeline.translate", model.translationSettings.targetLanguage.displayName)
-    }
-    return L.tr("summary.pipeline.transcribe")
 }

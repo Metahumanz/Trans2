@@ -26,6 +26,41 @@ struct VADModelTests {
         #expect(try JSONDecoder().decode(VADSettings.self, from: data) == settings)
     }
 
+    @Test
+    func defaultTuningIsDetectedIndependentlyOfModelAndEnableState() {
+        var settings = VADSettings.default
+        #expect(settings.tuningIsDefault)
+        settings.isEnabled = true
+        settings.modelPath = "/tmp/custom-silero.bin"
+        #expect(settings.tuningIsDefault)
+        settings.threshold = 0.7
+        #expect(!settings.tuningIsDefault)
+    }
+
+    @MainActor
+    @Test
+    func resettingVADTuningKeepsModelSelectionAndEnableState() {
+        let suiteName = "VADResetTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = AppModel(defaults: defaults)
+        model.vadSettings = VADSettings(
+            isEnabled: true,
+            modelPath: "/tmp/custom-silero.bin",
+            threshold: 0.7,
+            minSpeechDurationMs: 400,
+            minSilenceDurationMs: 650,
+            speechPadMs: 175
+        )
+        model.resetVADTuningDefaults()
+
+        #expect(model.vadSettings.tuningIsDefault)
+        #expect(model.vadSettings.isEnabled)
+        #expect(model.vadSettings.modelPath == "/tmp/custom-silero.bin")
+    }
+
     @MainActor
     @Test
     func appModelPersistsAndRestoresVADSettings() {

@@ -444,4 +444,21 @@ extension TaskPresentationTests {
         #expect(base(true, false) == .missingTranslationModel)
         #expect(base(true, true) == nil)
     }
+
+    @Test
+    func translationNeedsAnAPIKeyBeforeStarting() {
+        let reason = TaskPresentation.startDisabledReason(
+            isRunning: false,
+            isDownloadingRuntime: false,
+            inputCount: 1,
+            hasWhisperCLI: true,
+            hasModel: true,
+            outputFormatCount: 1,
+            translationEnabled: true,
+            hasTranslationProvider: true,
+            translationProviderHasKey: false,
+            translationModelReady: true
+        )
+        #expect(reason == .missingTranslationKey)
+    }
 }
